@@ -200,16 +200,40 @@ public sealed class CloudGenshinLoginService
         await OpenLoginAsync(dataDir, accountTag, ct).ConfigureAwait(false);
         var cdp = _session.Client!;
 
-        // 定位登录 iframe 坐标并点击右上角扫码切换图标（如需要），或直接截取登录框区域
+        // 定位登录 iframe 坐标；先截取一次检查是否已在扫码页，避免重复调用时盲点右上角把扫码页切走或误关弹窗
         var rect = await FindLoginIframeRectAsync(cdp, ct).ConfigureAwait(false);
-        if (forceSwitchTab && rect is not null)
+        var png = await CaptureRegionPngAsync(cdp, rect, ct).ConfigureAwait(false);
+        var decoded = DecodeQrUrl(png);
+
+        if (forceSwitchTab && string.IsNullOrEmpty(decoded) && rect is not null)
         {
-            // 米哈游通行证登录弹窗右上角扫码入口常见偏移（若已是扫码页则忽略）
+            // 米哈游通行证登录弹窗右上角扫码入口常见偏移（仅在当前未识别到二维码时尝试切换）
             await ClickPageAsync(cdp, rect.Value.X + rect.Value.Width - 36, rect.Value.Y + 36, ct).ConfigureAwait(false);
             await Task.Delay(800, ct).ConfigureAwait(false);
+
+            var rectAfter = await FindLoginIframeRectAsync(cdp, ct).ConfigureAwait(false);
+            if (rectAfter is null)
+            {
+                // 若误触关闭按钮导致弹窗消失，重新打开登录弹窗
+                await OpenLoginAsync(dataDir, accountTag, ct).ConfigureAwait(false);
+                rectAfter = await FindLoginIframeRectAsync(cdp, ct).ConfigureAwait(false);
+            }
+
+            png = await CaptureRegionPngAsync(cdp, rectAfter ?? rect, ct).ConfigureAwait(false);
+            decoded = DecodeQrUrl(png);
         }
 
-        // 优先裁剪登录弹窗区域截图，确保二维码清晰且体积小
+        _lastQrPng = png;
+        _lastQrUrl = decoded;
+        _lastQrCapturedAt = DateTimeOffset.UtcNow;
+        return (png, decoded);
+    }
+
+    private static async Task<byte[]> CaptureRegionPngAsync(
+        CdpClient cdp,
+        (double X, double Y, double Width, double Height)? rect,
+        CancellationToken ct)
+    {
         object clipParams = rect is { Width: > 100, Height: > 100 } r
             ? new
             {
@@ -222,13 +246,7 @@ public sealed class CloudGenshinLoginService
         var res = await cdp.SendAsync("Page.captureScreenshot", clipParams, ct, TimeSpan.FromSeconds(15)).ConfigureAwait(false);
         var b64 = res?["data"]?.GetValue<string>()
                   ?? throw new InvalidOperationException("截取登录二维码失败");
-        var png = Convert.FromBase64String(b64);
-        var decoded = DecodeQrUrl(png);
-
-        _lastQrPng = png;
-        _lastQrUrl = decoded;
-        _lastQrCapturedAt = DateTimeOffset.UtcNow;
-        return (png, decoded);
+        return Convert.FromBase64String(b64);
     }
 
     public (byte[]? PngBytes, string QrUrl) GetCachedQrCode() => (_lastQrPng, _lastQrUrl);

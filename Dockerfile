@@ -41,16 +41,19 @@ ENV BGI_HOST=0.0.0.0 \
     DOTNET_EnableDiagnostics=0 \
     TZ=Asia/Shanghai
 
-# Install native Debian Chromium (non-snap) + CJK fonts + .NET ICU + OpenCV / ONNX / Skia / ClearScript system libs + tini
+# Install native Debian Chromium (non-snap) + CJK fonts + .NET ICU + OpenCV (manylinux_2_28 GTK3) / ONNX / Skia / ClearScript system libs + tini
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
         chromium \
         fonts-noto-cjk \
         libatomic1 \
+        libfreetype6 \
         libgl1 \
         libglib2.0-0 \
         libgomp1 \
+        libgtk-3-0 \
+        libharfbuzz0b \
         libicu72 \
         libjpeg62-turbo \
         libpng16-16 \

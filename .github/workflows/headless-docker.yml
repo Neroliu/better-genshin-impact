@@ -33,6 +33,8 @@ jobs:
         run: |
           dotnet restore BetterGenshinImpact.Headless/BetterGenshinImpact.Headless.csproj
           dotnet build BetterGenshinImpact.Headless/BetterGenshinImpact.Headless.csproj -c Release --no-restore
+          dotnet BetterGenshinImpact.Headless/bin/Release/net10.0/BetterGI.Headless.dll --self-test --data-dir /tmp/bgi-ci-selftest/data --logs-dir /tmp/bgi-ci-selftest/logs
+          rm -rf /tmp/bgi-ci-selftest
 
       - name: Publish self-contained linux-x64 archive (for CloudGameManager)
         run: |
@@ -118,4 +120,12 @@ jobs:
           assert d.get("success") is True and len(tasks) >= 10, d
           print(f"Tasks OK: {len(tasks)} registered tasks")
           '
+          curl -fsS -H "Authorization: Bearer smoketoken" http://127.0.0.1:15078/api/configs/config >/tmp/config.json
+          python3 -c '
+          import json
+          d = json.load(open("/tmp/config.json"))
+          assert d.get("success") is True and isinstance(d.get("data", {}).get("autoDomainConfig"), dict), d
+          print("Config OK")
+          '
+          docker exec bgi-smoke /app/BetterGI.Headless --self-test --data-dir /tmp/selftest/data --logs-dir /tmp/selftest/logs
           docker exec bgi-smoke /usr/local/bin/chromium-container --version

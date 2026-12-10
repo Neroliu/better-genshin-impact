@@ -198,11 +198,12 @@ public static class HeadlessApiEndpoints
                                ?? (body["tasks"] as JsonArray)?.FirstOrDefault()?.GetValue<string>()
                                ?? "one_dragon";
                 var accountTag = body["account_tag"]?.GetValue<string>() ?? "default";
+                var oneDragonConfig = body["one_dragon_config"]?.GetValue<string>();
                 var exitBrowserAfter = body["exit_browser_after"]?.GetValue<bool>() ?? false;
                 var notify = body["notify"]?.GetValue<bool>() ?? false;
                 JObject? parameters = body["parameters"] is JsonObject pObj ? JObject.Parse(pObj.ToJsonString()) : null;
 
-                var record = runtime.StartTasks(new[] { taskName }, accountTag, null, null, parameters, exitBrowserAfter, notify);
+                var record = runtime.StartTasks(new[] { taskName }, accountTag, null, oneDragonConfig, parameters, exitBrowserAfter, notify);
                 return Results.Json(ApiEnvelope.Ok(new
                 {
                     run_id = record.RunId,
@@ -320,27 +321,50 @@ public static class HeadlessApiEndpoints
 
         app.MapGet("/api/backend/logs", (int? limit, string? level) => Results.Json(ApiEnvelope.Ok(new
         {
-            logs = runtime.LogHub.GetRecent(limit ?? 200, level)
+            logs = runtime.LogHub.GetRecent(Math.Clamp(limit ?? 200, 1, 2000), level)
         })));
 
-        app.MapGet("/api/backend/logs/stream", async (HttpContext ctx, CancellationToken ct) =>
+        app.MapGet("/api/backend/logs/stream", async (HttpContext ctx, int? replay, CancellationToken ct) =>
         {
             ctx.Response.Headers.ContentType = "text/event-stream; charset=utf-8";
             ctx.Response.Headers.CacheControl = "no-cache";
             ctx.Response.Headers["X-Accel-Buffering"] = "no";
 
+            var replayCount = Math.Clamp(replay ?? 80, 0, 500);
             var (subId, reader) = runtime.LogHub.Subscribe();
             try
             {
-                foreach (var entry in runtime.LogHub.GetRecent(80))
+                if (replayCount > 0)
                 {
-                    await ctx.Response.WriteAsync($"data: {JsonSerializer.Serialize(entry, SseJsonOptions)}\n\n", ct).ConfigureAwait(false);
+                    foreach (var entry in runtime.LogHub.GetRecent(replayCount))
+                    {
+                        await ctx.Response.WriteAsync($"data: {JsonSerializer.Serialize(entry, SseJsonOptions)}\n\n", ct).ConfigureAwait(false);
+                    }
                 }
                 await ctx.Response.Body.FlushAsync(ct).ConfigureAwait(false);
 
-                await foreach (var entry in reader.ReadAllAsync(ct).ConfigureAwait(false))
+                while (!ct.IsCancellationRequested)
                 {
-                    await ctx.Response.WriteAsync($"data: {JsonSerializer.Serialize(entry, SseJsonOptions)}\n\n", ct).ConfigureAwait(false);
+                    using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    heartbeatCts.CancelAfter(TimeSpan.FromSeconds(15));
+                    bool hasData;
+                    try
+                    {
+                        hasData = await reader.WaitToReadAsync(heartbeatCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        await ctx.Response.WriteAsync(": keepalive\n\n", ct).ConfigureAwait(false);
+                        await ctx.Response.Body.FlushAsync(ct).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    if (!hasData) break;
+
+                    while (reader.TryRead(out var entry))
+                    {
+                        await ctx.Response.WriteAsync($"data: {JsonSerializer.Serialize(entry, SseJsonOptions)}\n\n", ct).ConfigureAwait(false);
+                    }
                     await ctx.Response.Body.FlushAsync(ct).ConfigureAwait(false);
                 }
             }
@@ -351,12 +375,14 @@ public static class HeadlessApiEndpoints
             }
         });
 
-        app.MapGet("/api/backend/screenshot", async (string? format, int? quality, CancellationToken ct) =>
+        app.MapGet("/api/backend/screenshot", async (HttpContext ctx, string? format, int? quality, CancellationToken ct) =>
         {
             try
             {
                 var fmt = string.Equals(format, "png", StringComparison.OrdinalIgnoreCase) ? "png" : "jpeg";
-                var bytes = await runtime.BrowserSession.CaptureScreenshotBytesAsync(fmt, quality ?? 85, ct).ConfigureAwait(false);
+                var q = Math.Clamp(quality ?? 85, 10, 100);
+                var bytes = await runtime.BrowserSession.CaptureScreenshotBytesAsync(fmt, q, ct).ConfigureAwait(false);
+                ctx.Response.Headers.CacheControl = "no-store";
                 return Results.File(bytes, fmt == "png" ? "image/png" : "image/jpeg");
             }
             catch (Exception ex)
@@ -419,11 +445,12 @@ public static class HeadlessApiEndpoints
             }
         });
 
-        app.MapGet("/api/cloudgame/qrcode", async (string? account_tag, CancellationToken ct) =>
+        app.MapGet("/api/cloudgame/qrcode", async (HttpContext ctx, string? account_tag, CancellationToken ct) =>
         {
             try
             {
                 var (png, _) = await runtime.LoginService.CaptureQrCodeAsync(runtime.DataDir, account_tag ?? "default", true, ct).ConfigureAwait(false);
+                ctx.Response.Headers.CacheControl = "no-store";
                 return Results.File(png, "image/png");
             }
             catch (Exception ex)
@@ -484,7 +511,7 @@ public static class HeadlessApiEndpoints
             }
         });
 
-        app.MapGet("/api/cloudgame/login/qrcode/image", async (CancellationToken ct) =>
+        app.MapGet("/api/cloudgame/login/qrcode/image", async (HttpContext ctx, CancellationToken ct) =>
         {
             var (png, _) = runtime.LoginService.GetCachedQrCode();
             if (png is null)
@@ -498,6 +525,7 @@ public static class HeadlessApiEndpoints
                     return Results.Json(ApiEnvelope.Fail(ex.Message), statusCode: 503);
                 }
             }
+            ctx.Response.Headers.CacheControl = "no-store";
             return Results.File(png, "image/png");
         });
 
@@ -512,11 +540,12 @@ public static class HeadlessApiEndpoints
             }));
         });
 
-        app.MapGet("/api/cloudgame/login/captcha/image", async (CancellationToken ct) =>
+        app.MapGet("/api/cloudgame/login/captcha/image", async (HttpContext ctx, CancellationToken ct) =>
         {
             try
             {
                 var png = await runtime.LoginService.CaptureCaptchaImageAsync(ct).ConfigureAwait(false);
+                ctx.Response.Headers.CacheControl = "no-store";
                 return Results.File(png, "image/png");
             }
             catch (Exception ex)

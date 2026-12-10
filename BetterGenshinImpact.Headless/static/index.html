@@ -211,7 +211,7 @@
   <div class="toolbar">
     <input id="accountInput" value="default" placeholder="账号标识 (account_tag)" style="width:130px" />
     <input id="tokenInput" type="password" placeholder="Access Token (可选)" style="width:150px" />
-    <button onclick="saveToken()">保存令牌</button>
+    <button id="saveTokenBtn" onclick="saveToken()">保存令牌</button>
     <button class="primary" onclick="refreshAll()">刷新状态</button>
   </div>
 </header>
@@ -260,7 +260,7 @@
         <h2>实时运行日志 (SSE)</h2>
         <div class="row">
           <button onclick="loadRecentLogs()">重载日志</button>
-          <button onclick="document.getElementById('logBox').textContent=''">清空</button>
+          <button onclick="clearLogs()">清空</button>
         </div>
       </div>
       <div class="logs" id="logBox"></div>
@@ -298,13 +298,20 @@
 <div class="toast" id="toast"></div>
 
 <script>
-  let token = localStorage.getItem('bgi_token') || '';
+  const isCgmProxied = Boolean(window.__CGM_PROXIED__ || document.querySelector('script[data-cgm-shim]'));
+  let token = isCgmProxied ? '' : (localStorage.getItem('bgi_token') || '');
   let selectedTaskId = 'one_dragon';
   let autoShotTimer = null;
   let logStream = null;
   let dragStart = null;
+  let lastLogSeq = 0;
 
-  document.getElementById('tokenInput').value = token;
+  if (isCgmProxied) {
+    document.getElementById('tokenInput').style.display = 'none';
+    document.getElementById('saveTokenBtn').style.display = 'none';
+  } else {
+    document.getElementById('tokenInput').value = token;
+  }
 
   function showToast(msg) {
     const el = document.getElementById('toast');
@@ -315,6 +322,7 @@
   }
 
   function saveToken() {
+    if (isCgmProxied) return;
     token = document.getElementById('tokenInput').value.trim();
     localStorage.setItem('bgi_token', token);
     showToast('访问令牌已保存');
@@ -322,9 +330,14 @@
     connectLogStream();
   }
 
+  function withTokenQuery(url) {
+    if (isCgmProxied || !token) return url;
+    return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token);
+  }
+
   async function api(path, opts = {}) {
     const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
-    if (token) headers['Authorization'] = 'Bearer ' + token;
+    if (!isCgmProxied && token) headers['Authorization'] = 'Bearer ' + token;
     const res = await fetch(path, Object.assign({}, opts, { headers }));
     const ct = res.headers.get('content-type') || '';
     if (ct.includes('application/json')) {
@@ -383,7 +396,14 @@
       for (const item of list) {
         const div = document.createElement('div');
         div.className = 'task-item' + (item.id === selectedTaskId ? ' selected' : '');
-        div.innerHTML = `<div class="task-name">${item.name || item.id}</div><div class="task-meta">${item.group || '任务'} · ${item.id}</div>`;
+        const nameEl = document.createElement('div');
+        nameEl.className = 'task-name';
+        nameEl.textContent = item.name || item.id;
+        const metaEl = document.createElement('div');
+        metaEl.className = 'task-meta';
+        metaEl.textContent = `${item.group || '任务'} · ${item.id}`;
+        div.appendChild(nameEl);
+        div.appendChild(metaEl);
         div.onclick = () => {
           selectedTaskId = item.id;
           document.querySelectorAll('.task-item').forEach(x => x.classList.remove('selected'));
@@ -465,7 +485,7 @@
       const box = document.getElementById('qrBox');
       box.classList.add('show');
       const img = document.getElementById('qrImg');
-      img.src = '/api/cloudgame/login/qrcode/image?t=' + Date.now() + (token ? '&token=' + encodeURIComponent(token) : '');
+      img.src = withTokenQuery('/api/cloudgame/login/qrcode/image?t=' + Date.now());
       document.getElementById('qrUrlText').textContent = d.qrcode_url ? ('解析链接: ' + d.qrcode_url) : '请使用米游社 App 扫描左侧二维码';
       refreshScreenshot();
     } catch (e) {
@@ -476,7 +496,7 @@
   function refreshScreenshot() {
     const img = document.getElementById('screenImg');
     const ph = document.getElementById('screenPlaceholder');
-    const url = '/api/backend/screenshot?format=jpeg&quality=80&t=' + Date.now() + (token ? '&token=' + encodeURIComponent(token) : '');
+    const url = withTokenQuery('/api/backend/screenshot?format=jpeg&quality=80&t=' + Date.now());
     img.onload = () => { img.style.display = 'block'; ph.style.display = 'none'; };
     img.onerror = () => { img.style.display = 'none'; ph.style.display = 'block'; };
     img.src = url;
@@ -564,7 +584,17 @@
     }
   }
 
+  function clearLogs() {
+    document.getElementById('logBox').textContent = '';
+    lastLogSeq = 0;
+  }
+
   function appendLogLine(entry) {
+    if (!entry) return;
+    if (typeof entry.sequence === 'number' && entry.sequence > 0) {
+      if (entry.sequence <= lastLogSeq) return;
+      lastLogSeq = entry.sequence;
+    }
     const box = document.getElementById('logBox');
     const div = document.createElement('div');
     const lvl = (entry.level || 'INFO').toUpperCase();
@@ -580,6 +610,7 @@
       const res = await api('/api/backend/logs?limit=120');
       const box = document.getElementById('logBox');
       box.textContent = '';
+      lastLogSeq = 0;
       for (const item of ((res.data && res.data.logs) || [])) appendLogLine(item);
     } catch (e) {
       console.warn('loadRecentLogs failed', e);
@@ -588,7 +619,7 @@
 
   function connectLogStream() {
     if (logStream) logStream.close();
-    const url = '/api/backend/logs/stream' + (token ? ('?token=' + encodeURIComponent(token)) : '');
+    const url = withTokenQuery('/api/backend/logs/stream?replay=80');
     logStream = new EventSource(url);
     logStream.onmessage = (ev) => {
       try { appendLogLine(JSON.parse(ev.data)); } catch (_) {}
@@ -600,8 +631,7 @@
   }
 
   refreshAll();
-  loadRecentLogs();
-  connectLogStream();
+  loadRecentLogs().finally(() => connectLogStream());
   setInterval(refreshStatus, 5000);
 </script>
 </body>

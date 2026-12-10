@@ -21,6 +21,12 @@ public class Global
     /// </summary>
     public static string? DataPath { get; set; }
 
+    /// <summary>
+    /// 可选的日志根目录（无头/容器模式下由 --logs-dir 或 BGI_LOGS_DIR 设置）。
+    /// 非空时，log/ 路径会优先重定向到此目录，使应用内部日志与宿主日志目录保持一致。
+    /// </summary>
+    public static string? LogsPath { get; set; }
+
     public static readonly JsonSerializerOptions ManifestJsonOptions = new()
     {
         NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals,
@@ -37,12 +43,35 @@ public class Global
             ? relativePath
             : relativePath.Replace('\\', Path.DirectorySeparatorChar);
 
+        if (!string.IsNullOrWhiteSpace(LogsPath) && TryExtractLogSubPath(normalized, out var logSubPath))
+        {
+            return string.IsNullOrEmpty(logSubPath) ? LogsPath : Path.Combine(LogsPath, logSubPath);
+        }
+
         if (!string.IsNullOrWhiteSpace(DataPath) && IsWritableDataRelativePath(normalized))
         {
             return Path.Combine(DataPath, normalized);
         }
 
         return Path.Combine(StartUpPath, normalized);
+    }
+
+    private static bool TryExtractLogSubPath(string normalizedPath, out string subPath)
+    {
+        var trimmed = normalizedPath.TrimStart(Path.DirectorySeparatorChar, '/');
+        if (trimmed.Equals("log", StringComparison.OrdinalIgnoreCase))
+        {
+            subPath = string.Empty;
+            return true;
+        }
+        var prefix = $"log{Path.DirectorySeparatorChar}";
+        if (trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            subPath = trimmed[prefix.Length..];
+            return true;
+        }
+        subPath = string.Empty;
+        return false;
     }
 
     private static bool IsWritableDataRelativePath(string normalizedPath)

@@ -57,6 +57,7 @@ var port = int.TryParse(Environment.GetEnvironmentVariable("BGI_PORT"), out var 
 var dataDir = Environment.GetEnvironmentVariable("BGI_DATA_DIR") ?? Path.Combine(AppContext.BaseDirectory, "data");
 var logsDir = Environment.GetEnvironmentVariable("BGI_LOGS_DIR") ?? string.Empty;
 var noScheduler = string.Equals(Environment.GetEnvironmentVariable("BGI_NO_SCHEDULER"), "true", StringComparison.OrdinalIgnoreCase);
+var selfTest = false;
 
 for (var i = 0; i < args.Length; i++)
 {
@@ -81,6 +82,9 @@ for (var i = 0; i < args.Length; i++)
         case "--no-scheduler":
             noScheduler = true;
             break;
+        case "--self-test":
+            selfTest = true;
+            break;
     }
 }
 
@@ -96,6 +100,7 @@ SeedDefaultUserFiles(Path.Combine(AppContext.BaseDirectory, "User"), Path.Combin
 
 Global.StartUpPath = AppContext.BaseDirectory;
 Global.DataPath = dataDir;
+Global.LogsPath = effectiveLogDir;
 
 // 2. 初始化日志中心（Console + 滚动文件 + SSE HeadlessLogHub + ExternalLogHub）
 var headlessLogHub = new HeadlessLogHub(2000);
@@ -169,6 +174,12 @@ var onnxRuntimeLoader = new OnnxRuntimeLoader(allConfig.HardwareAccelerationConf
 services.AddSingleton(onnxRuntimeLoader);
 services.AddSingleton<IOnnxRuntimeSelection>(onnxRuntimeLoader);
 services.AddSingleton<IInferenceDeviceDiscovery, InferenceDeviceDiscovery>();
+services.AddSingleton<IInferenceBenchmarkLeaseProvider>(sp => new InferenceBenchmarkCoordinator(
+    BetterGenshinImpact.GameTask.Common.TaskControl.TaskSemaphore,
+    () => sp.GetRequiredService<TaskTriggerDispatcher>().PauseForInference()));
+services.AddSingleton<InferenceModelDiagnostics>();
+services.AddSingleton<IInferenceModelDiagnostics>(sp => sp.GetRequiredService<InferenceModelDiagnostics>());
+services.AddSingleton<InferenceRuntimeService>();
 services.AddSingleton<BgiOnnxFactory>();
 services.AddTransient(sp => sp.GetRequiredService<BgiOnnxFactory>().ForCurrentRuntime());
 services.AddSingleton<OcrFactory>();
@@ -297,6 +308,16 @@ App.InitializeServices(app.Services);
 ServerTimeHelper.Initialize(app.Services.GetRequiredService<IServerTimeProvider>());
 CultureInfo.CurrentUICulture = new CultureInfo("zh-Hans");
 
+var inferenceRuntime = app.Services.GetRequiredService<InferenceRuntimeService>();
+await inferenceRuntime.InitializeAsync().ConfigureAwait(false);
+
+if (selfTest)
+{
+    RunSelfTest(app.Services);
+    await inferenceRuntime.StopAsync().ConfigureAwait(false);
+    return;
+}
+
 app.UseCors();
 app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(30) });
 
@@ -306,10 +327,65 @@ HeadlessApiEndpoints.MapAll(app, headlessRuntime, capabilityService);
 app.Map("/ws/v1/logs", app.Services.GetRequiredService<ExternalLogWebSocketHandler>().HandleAsync);
 app.MapMcp("/mcp");
 
-Log.Information("BetterGI Headless Server 启动监听 http://{Host}:{Port} (dataDir={DataDir}, cdp={CdpMode})",
-    host, port, dataDir, CdpBrowserSession.ResolveConfiguredCdpUrl() ?? "standalone");
+Log.Information("BetterGI Headless Server 启动监听 http://{Host}:{Port} (dataDir={DataDir}, logsDir={LogsDir}, cdp={CdpMode})",
+    host, port, dataDir, effectiveLogDir, CdpBrowserSession.ResolveConfiguredCdpUrl() ?? "standalone");
 
-await app.RunAsync().ConfigureAwait(false);
+try
+{
+    await app.RunAsync().ConfigureAwait(false);
+}
+finally
+{
+    try { await inferenceRuntime.StopAsync().ConfigureAwait(false); } catch { }
+}
+
+static void RunSelfTest(IServiceProvider sp)
+{
+    // 1. OpenCV native library load + ImEncode/ImDecode + QRCodeDetector + SIFT + SURF + CvDnn
+    using var mat = new OpenCvSharp.Mat(64, 64, OpenCvSharp.MatType.CV_8UC3, new OpenCvSharp.Scalar(32, 64, 128));
+    var png = mat.ImEncode(".png");
+    using var decoded = OpenCvSharp.Cv2.ImDecode(png, OpenCvSharp.ImreadModes.Color);
+    if (decoded.Empty() || decoded.Width != 64 || decoded.Height != 64)
+        throw new InvalidOperationException("OpenCV ImDecode self-test failed");
+    using (var qr = new OpenCvSharp.QRCodeDetector())
+    {
+        _ = qr.DetectAndDecode(decoded, out _);
+    }
+    using (var sift = OpenCvSharp.Features2D.SIFT.Create())
+    {
+        _ = sift.Detect(decoded);
+    }
+    using (var surf = OpenCvSharp.XFeatures2D.SURF.Create(100, 4, 3, false, true))
+    {
+        _ = surf.Detect(decoded);
+    }
+    using (var blob = OpenCvSharp.Dnn.CvDnn.BlobFromImage(decoded, 1.0 / 255.0))
+    {
+        if (blob.Empty()) throw new InvalidOperationException("OpenCV CvDnn.BlobFromImage self-test failed");
+    }
+
+    // 2. ONNX InferenceRuntimeService + BgiOnnxFactory + OcrFactory DI resolution
+    var inferenceRuntime = sp.GetRequiredService<InferenceRuntimeService>();
+    if (!inferenceRuntime.IsReady)
+        throw new InvalidOperationException("InferenceRuntimeService is not ready");
+    var onnxFactory = sp.GetRequiredService<BgiOnnxFactory>();
+    var sessionFactory = sp.GetRequiredService<BgiOnnxSessionFactory>();
+    var ocrFactory = sp.GetRequiredService<OcrFactory>();
+    _ = onnxFactory;
+    _ = sessionFactory.Runtime;
+    _ = ocrFactory.ActiveModelName;
+
+    // 3. HeadlessRuntime config read/write round-trip (System.Text.Json) & log path check
+    var runtime = sp.GetRequiredService<HeadlessRuntime>();
+    var cfg = runtime.ReadConfig("config", maskSecrets: true);
+    if (cfg is not System.Text.Json.Nodes.JsonObject cfgObj || cfgObj["autoDomainConfig"] is null)
+        throw new InvalidOperationException("ReadConfig(\"config\") missing camelCase autoDomainConfig");
+    var logPath = Global.Absolute(@"log\selftest.txt");
+    if (!Path.GetFullPath(logPath).StartsWith(Path.GetFullPath(Global.LogsPath!), StringComparison.Ordinal))
+        throw new InvalidOperationException($"Global.Absolute(log) did not redirect to LogsPath: {logPath}");
+
+    Console.WriteLine($"SELF-TEST OK: OpenCV={OpenCvSharp.Cv2.GetVersionString()}, ONNX={sessionFactory.Runtime.Engine}, OCR={ocrFactory.ActiveModelName}, LogsPath={Global.LogsPath}");
+}
 
 static void SeedDefaultUserFiles(string srcUserDir, string dstUserDir)
 {

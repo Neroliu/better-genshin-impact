@@ -5,6 +5,7 @@ using BetterGenshinImpact.Core.Input.Backends.WebSdk;
 using BetterGenshinImpact.Core.Mask;
 using BetterGenshinImpact.GameTask.Model;
 using BetterGenshinImpact.GameTask.Runtime;
+using BetterGenshinImpact.Headless.Runtime;
 using BetterGenshinImpact.Service.Interface;
 using Fischless.GameCapture;
 using Microsoft.Extensions.Logging;
@@ -53,16 +54,42 @@ public sealed class CdpRuntimeProvider : IGameRuntimeProvider
             _logger.LogInformation("等待云原神 WebRTC 数据通道就绪（如未登录请通过 HTTP API / Web 控制台扫码登录）...");
             var st = await _loginService.EnterGameAsync(_dataDir, _session.ActiveAccountTag, waitTimeoutSec: 180, ct)
                 .ConfigureAwait(false);
-            if (!_session.IsGameReady && st.GetValueOrDefault("state")?.ToString() == "login")
+            var state = st.GetValueOrDefault("state")?.ToString() ?? "unknown";
+            var loggedIn = st.GetValueOrDefault("logged_in") is true;
+            var timedOut = st.GetValueOrDefault("timeout") is true;
+            if (!_session.IsGameReady)
             {
-                _logger.LogWarning("云原神处于未登录状态，无法启动自动化任务");
-                return null;
+                if (state == "login" || !loggedIn)
+                {
+                    _logger.LogWarning("云原神处于未登录状态 (state={State})，无法启动自动化任务", state);
+                    throw new HeadlessTaskFailureException(
+                        "LOGIN_REQUIRED",
+                        "LOGIN_REQUIRED: 云原神处于未登录状态，请先完成米游社扫码或短信登录",
+                        exitCode: 21);
+                }
+
+                if (timedOut || state is "in_queue" or "select_queue" or "game_loading" or "loading" or "disconnected")
+                {
+                    _logger.LogWarning("等待云原神进入游戏超时 (state={State})", state);
+                    throw new HeadlessTaskFailureException(
+                        "QUEUE_TIMEOUT",
+                        $"QUEUE_TIMEOUT: 等待云原神进入游戏超时 (state={state})",
+                        exitCode: 124);
+                }
+
+                throw new HeadlessTaskFailureException(
+                    "GAME_NOT_READY",
+                    $"GAME_NOT_READY: 云原神画面或 WebRTC 通道未就绪 (state={state})",
+                    exitCode: 22);
             }
         }
 
         if (_session.Client is null || _session.InputBridge is null)
         {
-            return null;
+            throw new HeadlessTaskFailureException(
+                "RUNTIME_UNAVAILABLE",
+                "RUNTIME_UNAVAILABLE: 云原神 CDP 会话或输入桥未就绪",
+                exitCode: 22);
         }
 
         var window = new CdpGameWindow(() => _session.IsGameReady, CdpBrowserSession.TargetWidth, CdpBrowserSession.TargetHeight);

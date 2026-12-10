@@ -63,6 +63,7 @@ public sealed class CdpWebInputBridge : IWebInputBridge, IDisposable
     private static string? _sdkScriptCache;
     private readonly CdpClient _cdp;
     private readonly ILogger _logger;
+    private readonly IReadOnlyList<string> _registeredScriptIds;
     private readonly Channel<(string Method, string ArgsJson)> _queue =
         Channel.CreateUnbounded<(string, string)>(new UnboundedChannelOptions { SingleReader = true });
     private readonly CancellationTokenSource _cts = new();
@@ -70,12 +71,15 @@ public sealed class CdpWebInputBridge : IWebInputBridge, IDisposable
     private long _lastWarnTicks = long.MinValue;
     private volatile bool _disposed;
 
-    private CdpWebInputBridge(CdpClient cdp, ILogger logger)
+    private CdpWebInputBridge(CdpClient cdp, ILogger logger, IReadOnlyList<string> registeredScriptIds)
     {
         _cdp = cdp;
         _logger = logger;
+        _registeredScriptIds = registeredScriptIds;
         _pumpTask = Task.Run(PumpLoopAsync);
     }
+
+    public IReadOnlyList<string> RegisteredScriptIds => _registeredScriptIds;
 
     public static string GetSdkScript()
     {
@@ -92,8 +96,17 @@ public sealed class CdpWebInputBridge : IWebInputBridge, IDisposable
     public static async Task<CdpWebInputBridge> InstallAsync(CdpClient cdp, ILogger logger, CancellationToken ct = default)
     {
         var wrappedSdk = $"if (window.top === window) {{\n{GetSdkScript()}\n}}";
-        await cdp.SendAsync("Page.addScriptToEvaluateOnNewDocument", new { source = wrappedSdk }, ct).ConfigureAwait(false);
-        await cdp.SendAsync("Page.addScriptToEvaluateOnNewDocument", new { source = BootstrapScript }, ct).ConfigureAwait(false);
+        var scriptIds = new List<string>(2);
+        var sdkReg = await cdp.SendAsync("Page.addScriptToEvaluateOnNewDocument", new { source = wrappedSdk }, ct).ConfigureAwait(false);
+        if (sdkReg?["identifier"]?.GetValue<string>() is { Length: > 0 } sdkId)
+        {
+            scriptIds.Add(sdkId);
+        }
+        var bootReg = await cdp.SendAsync("Page.addScriptToEvaluateOnNewDocument", new { source = BootstrapScript }, ct).ConfigureAwait(false);
+        if (bootReg?["identifier"]?.GetValue<string>() is { Length: > 0 } bootId)
+        {
+            scriptIds.Add(bootId);
+        }
 
         // 也立即在当前页面注入，支持附着到已打开的云原神标签页
         try
@@ -106,7 +119,7 @@ public sealed class CdpWebInputBridge : IWebInputBridge, IDisposable
             logger.LogDebug(ex, "当前页即时注入 ys-input-inject.js 跳过（页面可能尚未导航）");
         }
 
-        return new CdpWebInputBridge(cdp, logger);
+        return new CdpWebInputBridge(cdp, logger, scriptIds);
     }
 
     public void Invoke(string method, params object[] args)

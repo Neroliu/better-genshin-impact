@@ -26,6 +26,19 @@ using Newtonsoft.Json.Linq;
 
 namespace BetterGenshinImpact.Headless.Runtime;
 
+public sealed class HeadlessTaskFailureException : Exception
+{
+    public HeadlessTaskFailureException(string errorCode, string message, int exitCode = 1, Exception? innerException = null)
+        : base(message, innerException)
+    {
+        ErrorCode = string.IsNullOrWhiteSpace(errorCode) ? "TASK_FAILED" : errorCode;
+        ExitCode = exitCode == 0 ? 1 : exitCode;
+    }
+
+    public string ErrorCode { get; }
+    public int ExitCode { get; }
+}
+
 public sealed class HeadlessRunRecord
 {
     public string RunId { get; init; } = Guid.NewGuid().ToString("N")[..12];
@@ -38,6 +51,7 @@ public sealed class HeadlessRunRecord
     public string StartedAt { get; init; } = DateTimeOffset.UtcNow.ToString("O");
     public string? FinishedAt { get; set; }
     public string? Error { get; set; }
+    public string? ErrorCode { get; set; }
     public int? ExitCode { get; set; }
 }
 
@@ -319,7 +333,21 @@ public sealed class HeadlessRuntime
                     }
                     if (result.Outcome is SoloTaskRunOutcome.Faulted or SoloTaskRunOutcome.Rejected)
                     {
-                        throw new InvalidOperationException(result.ErrorMessage ?? $"任务 {taskId} 执行失败 ({result.Outcome})");
+                        var errMsg = result.ErrorMessage ?? $"任务 {taskId} 执行失败 ({result.Outcome})";
+                        if (errMsg.Contains("LOGIN_REQUIRED", StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new HeadlessTaskFailureException("LOGIN_REQUIRED", errMsg, exitCode: 21);
+                        }
+                        if (errMsg.Contains("QUEUE_TIMEOUT", StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new HeadlessTaskFailureException("QUEUE_TIMEOUT", errMsg, exitCode: 124);
+                        }
+                        if (errMsg.Contains("GAME_NOT_READY", StringComparison.OrdinalIgnoreCase)
+                            || errMsg.Contains("RUNTIME_UNAVAILABLE", StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new HeadlessTaskFailureException("GAME_NOT_READY", errMsg, exitCode: 22);
+                        }
+                        throw new InvalidOperationException(errMsg);
                     }
                     if (result.TaskResult is { Kind: SoloTaskResultKind.Failed })
                     {
@@ -339,14 +367,26 @@ public sealed class HeadlessRuntime
         {
             record.Status = "cancelled";
             record.Error = "任务已停止";
+            record.ErrorCode = "CANCELLED";
             record.ExitCode = 130;
             record.FinishedAt = DateTimeOffset.UtcNow.ToString("O");
             _logger.LogWarning("BetterGI 无头任务已取消: run_id={RunId}", record.RunId);
+        }
+        catch (HeadlessTaskFailureException hex)
+        {
+            record.Status = "failed";
+            record.Error = hex.Message;
+            record.ErrorCode = hex.ErrorCode;
+            record.ExitCode = hex.ExitCode;
+            record.FinishedAt = DateTimeOffset.UtcNow.ToString("O");
+            _logger.LogWarning("BetterGI 无头任务执行失败: run_id={RunId}, code={Code}, exit={Exit}, error={Error}",
+                record.RunId, hex.ErrorCode, hex.ExitCode, hex.Message);
         }
         catch (Exception ex)
         {
             record.Status = "failed";
             record.Error = ex.GetBaseException().Message;
+            record.ErrorCode = "TASK_FAILED";
             record.ExitCode = 1;
             record.FinishedAt = DateTimeOffset.UtcNow.ToString("O");
             _logger.LogError(ex, "BetterGI 无头任务执行失败: run_id={RunId}", record.RunId);
@@ -424,6 +464,7 @@ public sealed class HeadlessRuntime
                 ["finished_at"] = cur is null ? last?.FinishedAt : null,
                 ["last_task"] = _lastRun?.Tasks.FirstOrDefault() ?? _lastRun?.PlanId ?? string.Empty,
                 ["last_error"] = cur is null ? _lastRun?.Error : null,
+                ["last_error_code"] = cur is null ? _lastRun?.ErrorCode : null,
                 ["last_exit_code"] = cur is null ? _lastRun?.ExitCode : null
             };
         }
@@ -478,7 +519,7 @@ public sealed class HeadlessRuntime
             || string.Equals(name, "config.json", StringComparison.OrdinalIgnoreCase))
         {
             var all = _configService.Read();
-            var rawJson = JsonConvert.SerializeObject(all, Formatting.Indented);
+            var rawJson = System.Text.Json.JsonSerializer.Serialize(all, ConfigService.JsonOptions);
             var node = JsonNode.Parse(rawJson) ?? new JsonObject();
             if (maskSecrets) MaskSecretNodes(node);
             return node;
@@ -500,7 +541,11 @@ public sealed class HeadlessRuntime
             var path = ResolveOneDragonConfigPath(odName);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             var tmp = path + ".tmp";
-            File.WriteAllText(tmp, patch.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            File.WriteAllText(tmp, patch.ToJsonString(new JsonSerializerOptions
+            {
+                WriteIndented = true,
+                Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+            }));
             File.Move(tmp, path, overwrite: true);
             return patch;
         }
@@ -509,15 +554,24 @@ public sealed class HeadlessRuntime
             || string.Equals(name, "config.json", StringComparison.OrdinalIgnoreCase))
         {
             var all = _configService.Read();
-            var currentObj = JObject.FromObject(all);
-            var incoming = JObject.Parse(patch.ToJsonString());
-            StripMaskedSecrets(incoming);
-            currentObj.Merge(incoming, new JsonMergeSettings
-            {
-                MergeArrayHandling = MergeArrayHandling.Replace,
-                MergeNullValueHandling = MergeNullValueHandling.Ignore
-            });
-            JsonConvert.PopulateObject(currentObj.ToString(Formatting.None), _configService.Get());
+            var currentJson = System.Text.Json.JsonSerializer.Serialize(all, ConfigService.JsonOptions);
+            var currentNode = JsonNode.Parse(currentJson) as JsonObject ?? new JsonObject();
+            var incomingNode = patch.DeepClone() as JsonObject ?? new JsonObject();
+            StripMaskedSecretsNode(incomingNode);
+            MergeJsonObjectsCaseInsensitive(currentNode, incomingNode);
+
+            var mergedConfig = System.Text.Json.JsonSerializer.Deserialize<AllConfig>(
+                                   currentNode.ToJsonString(), ConfigService.JsonOptions)
+                               ?? throw new InvalidOperationException("合并后的 config.json 反序列化失败");
+
+            // 无头 Linux 环境固定保持 CPU 推理与禁用 Ncnn，避免外部配置误改导致运行时崩溃
+            mergedConfig.HardwareAccelerationConfig ??= new();
+            mergedConfig.HardwareAccelerationConfig.InferenceDevice = Core.Recognition.ONNX.InferenceDeviceType.Cpu;
+            mergedConfig.HardwareAccelerationConfig.Ncnn ??= new();
+            mergedConfig.HardwareAccelerationConfig.Ncnn.UseOcr = false;
+            mergedConfig.HardwareAccelerationConfig.Ncnn.UseYolo = false;
+
+            ApplyAllConfigProperties(mergedConfig, _configService.Get());
             _configService.Save();
             return ReadConfig("config", maskSecrets: true);
         }
@@ -530,7 +584,8 @@ public sealed class HeadlessRuntime
         var resolved = ResolveTaskId(taskId);
         var sectionName = ResolveConfigSectionName(resolved);
         var allNode = ReadConfig("config", maskSecrets: true) as JsonObject ?? new JsonObject();
-        if (sectionName is not null && allNode[sectionName] is JsonObject sectionObj)
+        if (sectionName is not null && TryGetPropertyCaseInsensitive(allNode, sectionName, out _, out var sectionNode)
+            && sectionNode is JsonObject sectionObj)
         {
             return new JsonObject
             {
@@ -593,20 +648,101 @@ public sealed class HeadlessRuntime
         return fullPath;
     }
 
-    private static string? ResolveConfigSectionName(string taskId) => taskId switch
+    private static string? ResolveConfigSectionName(string taskId)
     {
-        "auto_domain" => nameof(AllConfig.AutoDomainConfig),
-        "auto_fight" => nameof(AllConfig.AutoFightConfig),
-        "auto_boss" => nameof(AllConfig.AutoBossConfig),
-        "auto_ley_line_outcrop" => nameof(AllConfig.AutoLeyLineOutcropConfig),
-        "auto_stygian_onslaught" => nameof(AllConfig.AutoStygianOnslaughtConfig),
-        "auto_wood" => nameof(AllConfig.AutoWoodConfig),
-        "auto_fishing" => nameof(AllConfig.AutoFishingConfig),
-        "auto_artifact_salvage" => nameof(AllConfig.AutoArtifactSalvageConfig),
-        "auto_genius_invokation" => nameof(AllConfig.AutoGeniusInvokationConfig),
-        "auto_cook" => nameof(AllConfig.AutoCookConfig),
-        _ => null
-    };
+        var propName = taskId switch
+        {
+            "auto_domain" => nameof(AllConfig.AutoDomainConfig),
+            "auto_fight" => nameof(AllConfig.AutoFightConfig),
+            "auto_boss" => nameof(AllConfig.AutoBossConfig),
+            "auto_ley_line_outcrop" => nameof(AllConfig.AutoLeyLineOutcropConfig),
+            "auto_stygian_onslaught" => nameof(AllConfig.AutoStygianOnslaughtConfig),
+            "auto_wood" => nameof(AllConfig.AutoWoodConfig),
+            "auto_fishing" => nameof(AllConfig.AutoFishingConfig),
+            "auto_artifact_salvage" => nameof(AllConfig.AutoArtifactSalvageConfig),
+            "auto_genius_invokation" => nameof(AllConfig.AutoGeniusInvokationConfig),
+            "auto_cook" => nameof(AllConfig.AutoCookConfig),
+            _ => null
+        };
+        return propName is null ? null : JsonNamingPolicy.CamelCase.ConvertName(propName);
+    }
+
+    private static bool TryGetPropertyCaseInsensitive(JsonObject obj, string key, out string actualKey, out JsonNode? value)
+    {
+        if (obj.TryGetPropertyValue(key, out value))
+        {
+            actualKey = key;
+            return true;
+        }
+        foreach (var kv in obj)
+        {
+            if (string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase))
+            {
+                actualKey = kv.Key;
+                value = kv.Value;
+                return true;
+            }
+        }
+        actualKey = key;
+        value = null;
+        return false;
+    }
+
+    private static void MergeJsonObjectsCaseInsensitive(JsonObject target, JsonObject patch)
+    {
+        foreach (var kv in patch.ToList())
+        {
+            if (kv.Value is null) continue;
+            if (TryGetPropertyCaseInsensitive(target, kv.Key, out var existingKey, out var existingVal))
+            {
+                if (existingVal is JsonObject existingObj && kv.Value is JsonObject patchObj)
+                {
+                    MergeJsonObjectsCaseInsensitive(existingObj, patchObj);
+                }
+                else
+                {
+                    target[existingKey] = kv.Value.DeepClone();
+                }
+            }
+            else
+            {
+                target[kv.Key] = kv.Value.DeepClone();
+            }
+        }
+    }
+
+    private static void StripMaskedSecretsNode(JsonNode? node)
+    {
+        if (node is JsonObject obj)
+        {
+            foreach (var key in obj.Select(kv => kv.Key).ToList())
+            {
+                var child = obj[key];
+                if (child is JsonValue val && val.TryGetValue<string>(out var s) && s == "********" && IsSecretKey(key))
+                {
+                    obj.Remove(key);
+                }
+                else
+                {
+                    StripMaskedSecretsNode(child);
+                }
+            }
+        }
+        else if (node is JsonArray arr)
+        {
+            foreach (var item in arr) StripMaskedSecretsNode(item);
+        }
+    }
+
+    private static void ApplyAllConfigProperties(AllConfig source, AllConfig destination)
+    {
+        foreach (var prop in typeof(AllConfig).GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance))
+        {
+            if (!prop.CanRead || !prop.CanWrite || prop.GetIndexParameters().Length > 0) continue;
+            if (Attribute.IsDefined(prop, typeof(System.Text.Json.Serialization.JsonIgnoreAttribute))) continue;
+            prop.SetValue(destination, prop.GetValue(source));
+        }
+    }
 
     private static void MaskSecretNodes(JsonNode? node)
     {

@@ -25,11 +25,17 @@ public sealed class CdpBrowserSession : IAsyncDisposable
     public const int TargetHeight = 1080;
 
     private readonly ILogger<CdpBrowserSession> _logger;
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(10) };
+    private readonly HttpClient _http = new(new HttpClientHandler { UseProxy = false })
+    {
+        Timeout = TimeSpan.FromSeconds(10)
+    };
     private readonly SemaphoreSlim _opLock = new(1, 1);
 
     private Process? _ownedBrowserProcess;
     private int _ownedCdpPort;
+    private readonly object _stderrLock = new();
+    private readonly Queue<string> _ownedBrowserStderrTail = new();
+    private readonly List<string> _registeredNewDocScriptIds = new();
     private string _activeCdpHttpUrl = string.Empty;
     private string _activeAccountTag = "default";
     private string _activeTargetId = string.Empty;
@@ -82,7 +88,9 @@ public sealed class CdpBrowserSession : IAsyncDisposable
     public static string SanitizeAccountTag(string? tag)
     {
         if (string.IsNullOrWhiteSpace(tag)) return "default";
-        var cleaned = new string(tag.Trim().Select(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.' ? c : '_').ToArray());
+        var cleaned = System.Text.RegularExpressions.Regex
+            .Replace(tag.Trim(), "[^A-Za-z0-9_-]+", "_")
+            .Trim('_');
         return string.IsNullOrWhiteSpace(cleaned) ? "default" : cleaned;
     }
 
@@ -170,7 +178,7 @@ public sealed class CdpBrowserSession : IAsyncDisposable
             }, ct).ConfigureAwait(false);
 
             // 禁用 Pointer Lock（无头模式下游戏点击画布会请求 Pointer Lock）
-            await cdp.SendAsync("Page.addScriptToEvaluateOnNewDocument", new
+            var ptrLockReg = await cdp.SendAsync("Page.addScriptToEvaluateOnNewDocument", new
             {
                 source = """
                     (() => {
@@ -179,9 +187,18 @@ public sealed class CdpBrowserSession : IAsyncDisposable
                     })();
                     """
             }, ct).ConfigureAwait(false);
+            _registeredNewDocScriptIds.Clear();
+            if (ptrLockReg?["identifier"]?.GetValue<string>() is { Length: > 0 } ptrLockId)
+            {
+                _registeredNewDocScriptIds.Add(ptrLockId);
+            }
 
             // 注入 BetterGI 原生 ys-input-inject.js 与串行分发队列
             _inputBridge = await CdpWebInputBridge.InstallAsync(cdp, _logger, ct).ConfigureAwait(false);
+            foreach (var sid in _inputBridge.RegisteredScriptIds)
+            {
+                _registeredNewDocScriptIds.Add(sid);
+            }
 
             var isOnCloudPage = !string.IsNullOrEmpty(currentUrl)
                                 && currentUrl.Contains("ys.mihoyo.com/cloud", StringComparison.OrdinalIgnoreCase);
@@ -367,7 +384,26 @@ public sealed class CdpBrowserSession : IAsyncDisposable
         foreach (var a in args) psi.ArgumentList.Add(a);
 
         _logger.LogInformation("启动独立无头 Chromium: {Path} (port={Port}, profile={Profile})", browserPath, _ownedCdpPort, profileDir);
+        lock (_stderrLock)
+        {
+            _ownedBrowserStderrTail.Clear();
+        }
         var proc = Process.Start(psi) ?? throw new InvalidOperationException("无法启动 Chromium 进程");
+        proc.OutputDataReceived += (_, _) => { };
+        proc.ErrorDataReceived += (_, e) =>
+        {
+            if (string.IsNullOrEmpty(e.Data)) return;
+            lock (_stderrLock)
+            {
+                _ownedBrowserStderrTail.Enqueue(e.Data);
+                while (_ownedBrowserStderrTail.Count > 30)
+                {
+                    _ownedBrowserStderrTail.Dequeue();
+                }
+            }
+        };
+        proc.BeginOutputReadLine();
+        proc.BeginErrorReadLine();
         _ownedBrowserProcess = proc;
         _activeCdpHttpUrl = $"http://127.0.0.1:{_ownedCdpPort}";
 
@@ -378,7 +414,11 @@ public sealed class CdpBrowserSession : IAsyncDisposable
             ct.ThrowIfCancellationRequested();
             if (proc.HasExited)
             {
-                var stderr = await proc.StandardError.ReadToEndAsync(ct).ConfigureAwait(false);
+                string stderr;
+                lock (_stderrLock)
+                {
+                    stderr = string.Join(Environment.NewLine, _ownedBrowserStderrTail);
+                }
                 throw new InvalidOperationException($"Chromium 启动后提前退出 (exit={proc.ExitCode}): {stderr}");
             }
             try
@@ -428,9 +468,17 @@ public sealed class CdpBrowserSession : IAsyncDisposable
         if (chosen is null)
         {
             // 新建一个空白页（兼容新旧版 Chromium 的 PUT/GET /json/new）
-            using var req = new HttpRequestMessage(HttpMethod.Put, $"{cdpHttpUrl}/json/new?about:blank");
-            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
-            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            using var putReq = new HttpRequestMessage(HttpMethod.Put, $"{cdpHttpUrl}/json/new?about:blank");
+            using var putResp = await _http.SendAsync(putReq, ct).ConfigureAwait(false);
+            string body;
+            if ((int)putResp.StatusCode == 405)
+            {
+                body = await _http.GetStringAsync($"{cdpHttpUrl}/json/new?about:blank", ct).ConfigureAwait(false);
+            }
+            else
+            {
+                body = await putResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            }
             chosen = JsonNode.Parse(body) as JsonObject
                 ?? throw new InvalidOperationException($"创建 Chromium 标签页失败: {body}");
         }
@@ -465,8 +513,44 @@ public sealed class CdpBrowserSession : IAsyncDisposable
 
         if (_cdp is not null)
         {
+            if (_cdp.IsConnected)
+            {
+                // 清理新文档注入脚本、恢复共享视口，并在共享 CDP 分离时退回 about:blank 停止 WebRTC 流
+                foreach (var scriptId in _registeredNewDocScriptIds)
+                {
+                    try
+                    {
+                        await _cdp.SendAsync("Page.removeScriptToEvaluateOnNewDocument", new { identifier = scriptId },
+                            CancellationToken.None, TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                    }
+                    catch { }
+                }
+
+                try
+                {
+                    await _cdp.SendAsync("Emulation.clearDeviceMetricsOverride", null,
+                        CancellationToken.None, TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                }
+                catch { }
+
+                if (!killOwnedProcess)
+                {
+                    try
+                    {
+                        await _cdp.SendAsync("Page.navigate", new { url = "about:blank" },
+                            CancellationToken.None, TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                    }
+                    catch { }
+                }
+            }
+
+            _registeredNewDocScriptIds.Clear();
             await _cdp.DisposeAsync().ConfigureAwait(false);
             _cdp = null;
+        }
+        else
+        {
+            _registeredNewDocScriptIds.Clear();
         }
 
         if (killOwnedProcess && _ownedBrowserProcess is not null)
@@ -495,7 +579,11 @@ public sealed class CdpBrowserSession : IAsyncDisposable
             var full = Path.Combine(profileDir, lockFile);
             try
             {
-                if (File.Exists(full)) File.Delete(full);
+                // Linux 下 Chromium 的 SingletonLock 等锁文件多为悬空符号链接，File.Exists() 会返回 false
+                if (File.Exists(full) || new FileInfo(full).LinkTarget is not null)
+                {
+                    File.Delete(full);
+                }
             }
             catch { }
         }
