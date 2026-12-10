@@ -15,6 +15,12 @@ public class Global
 
     public static string StartUpPath { get; set; } = AppContext.BaseDirectory;
 
+    /// <summary>
+    /// 可选的可写数据根目录（无头/容器模式下由 --data-dir 或 BGI_DATA_DIR 设置）。
+    /// 非空时，User/、Data/、log/ 路径会重定向到此目录，程序内置 Assets/、GameTask/ 仍保留在 StartUpPath。
+    /// </summary>
+    public static string? DataPath { get; set; }
+
     public static readonly JsonSerializerOptions ManifestJsonOptions = new()
     {
         NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals,
@@ -27,7 +33,27 @@ public class Global
 
     public static string Absolute(string relativePath)
     {
-        return Path.Combine(StartUpPath, relativePath);
+        var normalized = OperatingSystem.IsWindows()
+            ? relativePath
+            : relativePath.Replace('\\', Path.DirectorySeparatorChar);
+
+        if (!string.IsNullOrWhiteSpace(DataPath) && IsWritableDataRelativePath(normalized))
+        {
+            return Path.Combine(DataPath, normalized);
+        }
+
+        return Path.Combine(StartUpPath, normalized);
+    }
+
+    private static bool IsWritableDataRelativePath(string normalizedPath)
+    {
+        var trimmed = normalizedPath.TrimStart(Path.DirectorySeparatorChar, '/');
+        return trimmed.Equals("User", StringComparison.OrdinalIgnoreCase)
+               || trimmed.StartsWith($"User{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+               || trimmed.Equals("Data", StringComparison.OrdinalIgnoreCase)
+               || trimmed.StartsWith($"Data{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+               || trimmed.Equals("log", StringComparison.OrdinalIgnoreCase)
+               || trimmed.StartsWith($"log{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase);
     }
 
     public static string ScriptPath()

@@ -1,0 +1,107 @@
+name: Headless Docker & Linux Release
+
+on:
+  push:
+    branches:
+      - refactor/20260930
+      - main
+    tags:
+      - "headless-*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Restore & Build BetterGenshinImpact.Headless
+        run: |
+          dotnet restore BetterGenshinImpact.Headless/BetterGenshinImpact.Headless.csproj
+          dotnet build BetterGenshinImpact.Headless/BetterGenshinImpact.Headless.csproj -c Release --no-restore
+
+      - name: Publish self-contained linux-x64 archive (for CloudGameManager)
+        run: |
+          dotnet publish BetterGenshinImpact.Headless/BetterGenshinImpact.Headless.csproj \
+            -c Release \
+            -r linux-x64 \
+            --self-contained true \
+            -p:DebugType=none \
+            -o publish-linux-x64
+          tar -czf bgi-headless-linux-x64.tar.gz -C publish-linux-x64 .
+          ls -lh bgi-headless-linux-x64.tar.gz
+
+      - name: Upload self-contained archive to rolling GitHub Release (headless-latest)
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="headless-latest"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" bgi-headless-linux-x64.tar.gz --clobber
+          else
+            gh release create "$TAG" bgi-headless-linux-x64.tar.gz \
+              --title "BetterGI Headless Linux (Rolling)" \
+              --notes "Auto-built self-contained Linux x64 headless package for CloudGameManager." \
+              --latest=false
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Headless Docker image
+        id: docker_build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/better-genshin-impact-headless:latest
+            ghcr.io/${{ github.repository_owner }}/better-genshin-impact-headless:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test Docker image (/api/health & /api/tasks)
+        run: |
+          docker run -d --name bgi-smoke -p 15078:5078 -e BGI_ACCESS_TOKEN=smoketoken \
+            ghcr.io/${{ github.repository_owner }}/better-genshin-impact-headless:${{ github.sha }}
+          trap 'docker logs bgi-smoke || true; docker rm -f bgi-smoke || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:15078/api/health >/tmp/health.json; then
+              break
+            fi
+            sleep 1
+          done
+          python3 -c '
+          import json
+          d = json.load(open("/tmp/health.json"))
+          assert d.get("success") is True, d
+          assert d.get("data", {}).get("status") == "healthy", d
+          print("Health OK:", d)
+          '
+          curl -fsS -H "Authorization: Bearer smoketoken" http://127.0.0.1:15078/api/tasks >/tmp/tasks.json
+          python3 -c '
+          import json
+          d = json.load(open("/tmp/tasks.json"))
+          tasks = d.get("data", {}).get("tasks", [])
+          assert d.get("success") is True and len(tasks) >= 10, d
+          print(f"Tasks OK: {len(tasks)} registered tasks")
+          '

@@ -1,0 +1,20 @@
+services:
+  bgi-headless:
+    image: ghcr.io/neroliu/better-genshin-impact-headless:latest
+    # 如需本地源码构建，取消下面注释并执行 docker compose up -d --build
+    # build: .
+    container_name: bgi-headless
+    restart: unless-stopped
+    shm_size: "1gb"
+    ports:
+      - "${BGI_PORT:-5078}:5078"
+    environment:
+      BGI_HOST: "0.0.0.0"
+      BGI_PORT: "5078"
+      BGI_DATA_DIR: "/app/data"
+      BGI_ACCESS_TOKEN: "${BGI_ACCESS_TOKEN:-}"
+      BGI_HEADLESS: "true"
+      BGI_MUTE_AUDIO: "true"
+      TZ: "Asia/Shanghai"
+    volumes:
+      - ./data:/app/data

@@ -1,0 +1,14 @@
+.git
+.github
+.idea
+.vs
+.vscode
+Test
+Build
+Docs
+data
+**/bin
+**/obj
+*.user
+*.suo
+*.log

@@ -1,0 +1,517 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net.Http;
+using System.Net.Sockets;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
+
+namespace BetterGenshinImpact.Headless.CdpCloud;
+
+/// <summary>
+/// 云原神无头 Chromium 会话管理器：
+/// - 当配置 <c>BGI_CDP_URL</c>（或 <c>CGM_BROWSER_CDP_URL</c>）时，以共享 CDP 模式附着到 CloudGameManager 托管的唯一 Chromium，停止时只 detach 不关闭浏览器进程；
+/// - 否则在容器/本机内以独立模式启动无头 Chromium，并按 <c>account_tag</c> 隔离持久化 Profile。
+/// </summary>
+public sealed class CdpBrowserSession : IAsyncDisposable
+{
+    public const string CloudGenshinUrl = "https://ys.mihoyo.com/cloud/?autobegin=1";
+    public const int TargetWidth = 1920;
+    public const int TargetHeight = 1080;
+
+    private readonly ILogger<CdpBrowserSession> _logger;
+    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(10) };
+    private readonly SemaphoreSlim _opLock = new(1, 1);
+
+    private Process? _ownedBrowserProcess;
+    private int _ownedCdpPort;
+    private string _activeCdpHttpUrl = string.Empty;
+    private string _activeAccountTag = "default";
+    private string _activeTargetId = string.Empty;
+    private CdpClient? _cdp;
+    private CdpWebInputBridge? _inputBridge;
+    private volatile WebSdkStatus _lastSdkStatus = new(null, null, "not started");
+    private volatile bool _isGameReady;
+    private int _consecutiveNotReady;
+    private CancellationTokenSource? _pollCts;
+    private Task? _pollTask;
+
+    public CdpBrowserSession(ILogger<CdpBrowserSession> logger)
+    {
+        _logger = logger;
+    }
+
+    public bool IsConnected => _cdp?.IsConnected == true;
+
+    public bool IsSharedCdpMode => !string.IsNullOrWhiteSpace(ResolveConfiguredCdpUrl());
+
+    public bool IsGameReady => IsConnected && _isGameReady;
+
+    public WebSdkStatus LastSdkStatus => _lastSdkStatus;
+
+    public string ActiveAccountTag => _activeAccountTag;
+
+    public string ActiveCdpUrl => _activeCdpHttpUrl;
+
+    public CdpClient? Client => _cdp;
+
+    public CdpWebInputBridge? InputBridge => _inputBridge;
+
+    public static string? ResolveConfiguredCdpUrl()
+    {
+        var raw = Environment.GetEnvironmentVariable("BGI_CDP_URL")
+                  ?? Environment.GetEnvironmentVariable("CGM_BROWSER_CDP_URL");
+        return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim().TrimEnd('/');
+    }
+
+    public static string ResolveProfileRoot(string dataDir)
+    {
+        var envRoot = Environment.GetEnvironmentVariable("BGI_PROFILE_ROOT");
+        if (!string.IsNullOrWhiteSpace(envRoot))
+        {
+            return Path.GetFullPath(envRoot.Trim());
+        }
+        return Path.Combine(dataDir, "profiles");
+    }
+
+    public static string SanitizeAccountTag(string? tag)
+    {
+        if (string.IsNullOrWhiteSpace(tag)) return "default";
+        var cleaned = new string(tag.Trim().Select(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.' ? c : '_').ToArray());
+        return string.IsNullOrWhiteSpace(cleaned) ? "default" : cleaned;
+    }
+
+    public static string? DetectBrowserPath()
+    {
+        var candidates = new[]
+        {
+            Environment.GetEnvironmentVariable("BGI_BROWSER_PATH"),
+            Environment.GetEnvironmentVariable("CGM_BROWSER_PATH"),
+            "/usr/local/bin/chromium-container",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+        };
+        foreach (var c in candidates)
+        {
+            if (!string.IsNullOrWhiteSpace(c) && File.Exists(c.Trim()))
+            {
+                return c.Trim();
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// 确保浏览器已连接并导航到云原神页面，视口锁定 1920x1080 且已注入 ys-input-inject.js。
+    /// </summary>
+    public async Task EnsureStartedAsync(
+        string dataDir,
+        string accountTag = "default",
+        bool navigateIfNeeded = true,
+        CancellationToken ct = default)
+    {
+        var safeTag = SanitizeAccountTag(accountTag);
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var configuredCdp = ResolveConfiguredCdpUrl();
+            var profileChanged = !string.Equals(_activeAccountTag, safeTag, StringComparison.Ordinal);
+
+            if (IsConnected && !profileChanged)
+            {
+                if (_inputBridge is not null)
+                {
+                    await _inputBridge.EnsureInjectedAsync(ct).ConfigureAwait(false);
+                }
+                return;
+            }
+
+            // 账号切换或断线重连：先清理旧连接（共享模式下不杀 Chromium 进程）
+            await DisconnectLockedAsync(killOwnedProcess: profileChanged && configuredCdp is null).ConfigureAwait(false);
+
+            _activeAccountTag = safeTag;
+            if (configuredCdp is not null)
+            {
+                _activeCdpHttpUrl = configuredCdp;
+                _logger.LogInformation("连接共享 Chromium CDP: {CdpUrl} (account={Account})", _activeCdpHttpUrl, safeTag);
+            }
+            else
+            {
+                await LaunchOwnedChromiumLockedAsync(dataDir, safeTag, ct).ConfigureAwait(false);
+            }
+
+            var (targetId, wsUrl, currentUrl) = await AcquireCloudPageTargetAsync(_activeCdpHttpUrl, ct).ConfigureAwait(false);
+            _activeTargetId = targetId;
+
+            var cdp = new CdpClient(_logger);
+            await cdp.ConnectAsync(new Uri(wsUrl), ct).ConfigureAwait(false);
+            _cdp = cdp;
+
+            await cdp.SendAsync("Page.enable", null, ct).ConfigureAwait(false);
+            await cdp.SendAsync("Runtime.enable", null, ct).ConfigureAwait(false);
+            await cdp.SendAsync("Network.enable", null, ct).ConfigureAwait(false);
+
+            // 强制 1920x1080 CSS & 物理像素视口（1:1 对齐 BetterGI 1080P 模板）
+            await cdp.SendAsync("Emulation.setDeviceMetricsOverride", new
+            {
+                width = TargetWidth,
+                height = TargetHeight,
+                deviceScaleFactor = 1,
+                mobile = false,
+                screenWidth = TargetWidth,
+                screenHeight = TargetHeight
+            }, ct).ConfigureAwait(false);
+
+            // 禁用 Pointer Lock（无头模式下游戏点击画布会请求 Pointer Lock）
+            await cdp.SendAsync("Page.addScriptToEvaluateOnNewDocument", new
+            {
+                source = """
+                    (() => {
+                      const blocked = () => Promise.reject(new DOMException('Pointer Lock disabled in headless mode.', 'NotAllowedError'));
+                      try { Object.defineProperty(Element.prototype, 'requestPointerLock', { configurable: true, writable: true, value: blocked }); } catch (_) {}
+                    })();
+                    """
+            }, ct).ConfigureAwait(false);
+
+            // 注入 BetterGI 原生 ys-input-inject.js 与串行分发队列
+            _inputBridge = await CdpWebInputBridge.InstallAsync(cdp, _logger, ct).ConfigureAwait(false);
+
+            var isOnCloudPage = !string.IsNullOrEmpty(currentUrl)
+                                && currentUrl.Contains("ys.mihoyo.com/cloud", StringComparison.OrdinalIgnoreCase);
+            if (navigateIfNeeded && !isOnCloudPage)
+            {
+                _logger.LogInformation("导航至云原神网页版: {Url}", CloudGenshinUrl);
+                await cdp.SendAsync("Page.navigate", new { url = CloudGenshinUrl }, ct).ConfigureAwait(false);
+            }
+
+            StartStatusPollingLocked();
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+    }
+
+    public async Task ReloadAsync(CancellationToken ct = default)
+    {
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_cdp is null || !_cdp.IsConnected)
+            {
+                throw new InvalidOperationException("云原神浏览器尚未启动");
+            }
+            await _cdp.SendAsync("Page.reload", new { ignoreCache = false }, ct).ConfigureAwait(false);
+            _isGameReady = false;
+            _consecutiveNotReady = 0;
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+    }
+
+    public async Task StopAsync(bool closeOwnedBrowser = true, CancellationToken ct = default)
+    {
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await DisconnectLockedAsync(killOwnedProcess: closeOwnedBrowser).ConfigureAwait(false);
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+    }
+
+    public async Task<byte[]> CaptureScreenshotBytesAsync(string format = "jpeg", int quality = 85, CancellationToken ct = default)
+    {
+        var cdp = _cdp;
+        if (cdp is null || !cdp.IsConnected)
+        {
+            throw new InvalidOperationException("云原神浏览器尚未连接");
+        }
+
+        var normalizedFormat = string.Equals(format, "png", StringComparison.OrdinalIgnoreCase) ? "png" : "jpeg";
+        object parameters = normalizedFormat == "png"
+            ? new { format = "png", fromSurface = true }
+            : new { format = "jpeg", quality = Math.Clamp(quality, 10, 100), fromSurface = true };
+
+        var res = await cdp.SendAsync("Page.captureScreenshot", parameters, ct, TimeSpan.FromSeconds(15))
+            .ConfigureAwait(false);
+        var b64 = res?["data"]?.GetValue<string>();
+        if (string.IsNullOrEmpty(b64))
+        {
+            throw new InvalidOperationException("CDP 截屏返回空数据");
+        }
+        return Convert.FromBase64String(b64);
+    }
+
+    public async Task<WebSdkStatus> RefreshSdkStatusAsync(CancellationToken ct = default)
+    {
+        var bridge = _inputBridge;
+        if (bridge is null || !IsConnected)
+        {
+            _isGameReady = false;
+            return _lastSdkStatus = new WebSdkStatus(null, null, "not connected");
+        }
+
+        await bridge.EnsureInjectedAsync(ct).ConfigureAwait(false);
+        var st = await bridge.GetStatusAsync(ct).ConfigureAwait(false);
+        _lastSdkStatus = st;
+        if (st.IsReady)
+        {
+            _consecutiveNotReady = 0;
+            _isGameReady = true;
+        }
+        else if (_isGameReady)
+        {
+            _consecutiveNotReady++;
+            if (_consecutiveNotReady >= 3)
+            {
+                _isGameReady = false;
+            }
+        }
+        return st;
+    }
+
+    private void StartStatusPollingLocked()
+    {
+        _pollCts?.Cancel();
+        _pollCts?.Dispose();
+        _pollCts = new CancellationTokenSource();
+        var token = _pollCts.Token;
+        _pollTask = Task.Run(async () =>
+        {
+            while (!token.IsCancellationRequested)
+            {
+                try
+                {
+                    await RefreshSdkStatusAsync(token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "轮询 ys-input-inject 状态异常");
+                }
+
+                try
+                {
+                    await Task.Delay(1500, token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+            }
+        }, CancellationToken.None);
+    }
+
+    private async Task LaunchOwnedChromiumLockedAsync(string dataDir, string accountTag, CancellationToken ct)
+    {
+        var browserPath = DetectBrowserPath()
+            ?? throw new InvalidOperationException("未找到可用的 Chromium/Chrome 可执行文件，请安装 chromium 或设置 BGI_BROWSER_PATH");
+
+        var profileDir = Path.Combine(ResolveProfileRoot(dataDir), accountTag);
+        Directory.CreateDirectory(profileDir);
+        CleanProfileLocks(profileDir);
+
+        _ownedCdpPort = AllocateFreeLoopbackPort();
+        var headless = !string.Equals(Environment.GetEnvironmentVariable("BGI_HEADLESS"), "false", StringComparison.OrdinalIgnoreCase);
+        var muteAudio = !string.Equals(Environment.GetEnvironmentVariable("BGI_MUTE_AUDIO"), "false", StringComparison.OrdinalIgnoreCase);
+
+        var args = new List<string>
+        {
+            "--remote-debugging-address=127.0.0.1",
+            $"--remote-debugging-port={_ownedCdpPort}",
+            $"--user-data-dir={profileDir}",
+            $"--window-size={TargetWidth},{TargetHeight}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-features=CalculateNativeWinOcclusion",
+            "--disable-dev-shm-usage",
+            "--autoplay-policy=no-user-gesture-required",
+            "--lang=zh-CN",
+        };
+        if (!OperatingSystem.IsWindows())
+        {
+            args.Add("--no-sandbox");
+            args.Add("--disable-setuid-sandbox");
+        }
+        if (headless) args.Add("--headless=new");
+        if (muteAudio) args.Add("--mute-audio");
+        args.Add("about:blank");
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = browserPath,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+
+        _logger.LogInformation("启动独立无头 Chromium: {Path} (port={Port}, profile={Profile})", browserPath, _ownedCdpPort, profileDir);
+        var proc = Process.Start(psi) ?? throw new InvalidOperationException("无法启动 Chromium 进程");
+        _ownedBrowserProcess = proc;
+        _activeCdpHttpUrl = $"http://127.0.0.1:{_ownedCdpPort}";
+
+        // 等待 CDP 端口就绪
+        var deadline = Environment.TickCount64 + 20_000;
+        while (Environment.TickCount64 < deadline)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (proc.HasExited)
+            {
+                var stderr = await proc.StandardError.ReadToEndAsync(ct).ConfigureAwait(false);
+                throw new InvalidOperationException($"Chromium 启动后提前退出 (exit={proc.ExitCode}): {stderr}");
+            }
+            try
+            {
+                using var resp = await _http.GetAsync($"{_activeCdpHttpUrl}/json/version", ct).ConfigureAwait(false);
+                if (resp.IsSuccessStatusCode)
+                {
+                    return;
+                }
+            }
+            catch { }
+
+            await Task.Delay(250, ct).ConfigureAwait(false);
+        }
+
+        throw new TimeoutException($"等待 Chromium CDP 就绪超时 ({_activeCdpHttpUrl})");
+    }
+
+    private async Task<(string TargetId, string WsUrl, string CurrentUrl)> AcquireCloudPageTargetAsync(
+        string cdpHttpUrl,
+        CancellationToken ct)
+    {
+        var listJson = await _http.GetStringAsync($"{cdpHttpUrl}/json/list", ct).ConfigureAwait(false);
+        var list = JsonNode.Parse(listJson) as JsonArray ?? new JsonArray();
+
+        // 优先复用已打开的云原神页面，其次复用任意空白/普通 page
+        JsonObject? cloudTarget = null;
+        JsonObject? fallbackPage = null;
+        foreach (var item in list.OfType<JsonObject>())
+        {
+            var type = item["type"]?.GetValue<string>();
+            var ws = item["webSocketDebuggerUrl"]?.GetValue<string>();
+            if (!string.Equals(type, "page", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(ws))
+            {
+                continue;
+            }
+            var url = item["url"]?.GetValue<string>() ?? string.Empty;
+            if (url.Contains("ys.mihoyo.com/cloud", StringComparison.OrdinalIgnoreCase))
+            {
+                cloudTarget = item;
+                break;
+            }
+            fallbackPage ??= item;
+        }
+
+        var chosen = cloudTarget ?? fallbackPage;
+        if (chosen is null)
+        {
+            // 新建一个空白页（兼容新旧版 Chromium 的 PUT/GET /json/new）
+            using var req = new HttpRequestMessage(HttpMethod.Put, $"{cdpHttpUrl}/json/new?about:blank");
+            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            chosen = JsonNode.Parse(body) as JsonObject
+                ?? throw new InvalidOperationException($"创建 Chromium 标签页失败: {body}");
+        }
+
+        var id = chosen["id"]?.GetValue<string>() ?? string.Empty;
+        var wsUrl = chosen["webSocketDebuggerUrl"]?.GetValue<string>()
+                    ?? throw new InvalidOperationException("CDP 目标缺少 webSocketDebuggerUrl");
+        var currentUrl = chosen["url"]?.GetValue<string>() ?? string.Empty;
+        return (id, wsUrl, currentUrl);
+    }
+
+    private async Task DisconnectLockedAsync(bool killOwnedProcess)
+    {
+        _isGameReady = false;
+        _consecutiveNotReady = 0;
+        _lastSdkStatus = new WebSdkStatus(null, null, "disconnected");
+
+        if (_pollCts is not null)
+        {
+            try { _pollCts.Cancel(); } catch { }
+            if (_pollTask is not null)
+            {
+                try { await _pollTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
+            }
+            _pollCts.Dispose();
+            _pollCts = null;
+            _pollTask = null;
+        }
+
+        _inputBridge?.Dispose();
+        _inputBridge = null;
+
+        if (_cdp is not null)
+        {
+            await _cdp.DisposeAsync().ConfigureAwait(false);
+            _cdp = null;
+        }
+
+        if (killOwnedProcess && _ownedBrowserProcess is not null)
+        {
+            try
+            {
+                if (!_ownedBrowserProcess.HasExited)
+                {
+                    _ownedBrowserProcess.Kill(entireProcessTree: true);
+                    await _ownedBrowserProcess.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                }
+            }
+            catch { }
+            finally
+            {
+                _ownedBrowserProcess.Dispose();
+                _ownedBrowserProcess = null;
+            }
+        }
+    }
+
+    private static void CleanProfileLocks(string profileDir)
+    {
+        foreach (var lockFile in new[] { "SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile" })
+        {
+            var full = Path.Combine(profileDir, lockFile);
+            try
+            {
+                if (File.Exists(full)) File.Delete(full);
+            }
+            catch { }
+        }
+    }
+
+    private static int AllocateFreeLoopbackPort()
+    {
+        using var listener = new TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        return ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await StopAsync(closeOwnedBrowser: true).ConfigureAwait(false);
+        _http.Dispose();
+        _opLock.Dispose();
+    }
+}

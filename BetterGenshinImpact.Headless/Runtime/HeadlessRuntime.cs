@@ -1,0 +1,634 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading;
+using System.Threading.Tasks;
+using BetterGenshinImpact.Core.Config;
+using BetterGenshinImpact.Core.Input;
+using BetterGenshinImpact.GameTask;
+using BetterGenshinImpact.GameTask.Runtime;
+using BetterGenshinImpact.GameTask.SoloTask;
+using BetterGenshinImpact.GameTask.SoloTask.Execution;
+using BetterGenshinImpact.Headless.CdpCloud;
+using BetterGenshinImpact.Headless.Server;
+using BetterGenshinImpact.Pulonia.Models;
+using BetterGenshinImpact.Pulonia.Services;
+using BetterGenshinImpact.Service;
+using BetterGenshinImpact.Service.Interface;
+using BetterGenshinImpact.Service.Notification;
+using BetterGenshinImpact.Service.Notification.Model;
+using Microsoft.Extensions.Logging;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+
+namespace BetterGenshinImpact.Headless.Runtime;
+
+public sealed class HeadlessRunRecord
+{
+    public string RunId { get; init; } = Guid.NewGuid().ToString("N")[..12];
+    public string AccountTag { get; init; } = "default";
+    public List<string> Tasks { get; init; } = new();
+    public string? PlanId { get; init; }
+    public string Status { get; set; } = "running"; // running | succeeded | failed | cancelled
+    public string CurrentTask { get; set; } = string.Empty;
+    public List<string> CompletedTasks { get; } = new();
+    public string StartedAt { get; init; } = DateTimeOffset.UtcNow.ToString("O");
+    public string? FinishedAt { get; set; }
+    public string? Error { get; set; }
+    public int? ExitCode { get; set; }
+}
+
+/// <summary>
+/// BetterGI 无头运行时协调器：统一封装任务目录、单/多任务串行执行、Pulonia 计划、配置读写、云原神会话与日志历史。
+/// </summary>
+public sealed class HeadlessRuntime
+{
+    private readonly IConfigService _configService;
+    private readonly SoloTaskRegistry _soloRegistry;
+    private readonly SoloTaskExecutionService _soloExecution;
+    private readonly IPuloniaTaskService _puloniaService;
+    private readonly PuloniaTaskStore _puloniaStore;
+    private readonly GameRuntimeService _gameRuntimeService;
+    private readonly TaskStopService _taskStopService;
+    private readonly NotificationService _notificationService;
+    private readonly ILogger<HeadlessRuntime> _logger;
+
+    private readonly object _runLock = new();
+    private HeadlessRunRecord? _activeRun;
+    private HeadlessRunRecord? _lastRun;
+    private CancellationTokenSource? _activeCts;
+    private readonly List<HeadlessRunRecord> _history = new();
+
+    private static readonly string[] SecretKeyHints =
+    {
+        "token", "secret", "password", "apikey", "api_key", "webhook", "cookie", "key", "bark", "telegram"
+    };
+
+    public HeadlessRuntime(
+        string dataDir,
+        HeadlessSettingsStore settingsStore,
+        HeadlessLogHub logHub,
+        CdpBrowserSession browserSession,
+        CloudGenshinLoginService loginService,
+        RemoteOperatorService operatorService,
+        IConfigService configService,
+        SoloTaskRegistry soloRegistry,
+        SoloTaskExecutionService soloExecution,
+        IPuloniaTaskService puloniaService,
+        PuloniaTaskStore puloniaStore,
+        GameRuntimeService gameRuntimeService,
+        TaskStopService taskStopService,
+        NotificationService notificationService,
+        ILogger<HeadlessRuntime> logger)
+    {
+        DataDir = dataDir;
+        SettingsStore = settingsStore;
+        LogHub = logHub;
+        BrowserSession = browserSession;
+        LoginService = loginService;
+        OperatorService = operatorService;
+        _configService = configService;
+        _soloRegistry = soloRegistry;
+        _soloExecution = soloExecution;
+        _puloniaService = puloniaService;
+        _puloniaStore = puloniaStore;
+        _gameRuntimeService = gameRuntimeService;
+        _taskStopService = taskStopService;
+        _notificationService = notificationService;
+        _logger = logger;
+    }
+
+    public string DataDir { get; }
+    public HeadlessSettingsStore SettingsStore { get; }
+    public HeadlessLogHub LogHub { get; }
+    public CdpBrowserSession BrowserSession { get; }
+    public CloudGenshinLoginService LoginService { get; }
+    public RemoteOperatorService OperatorService { get; }
+
+    public object ListTasks()
+    {
+        var soloTasks = _soloRegistry.All.Select(d => new Dictionary<string, object?>
+        {
+            ["id"] = d.TaskId,
+            ["name"] = d.DisplayName,
+            ["group"] = d.Group,
+            ["description"] = d.Description,
+            ["order"] = d.Order,
+            ["kind"] = "solo_task"
+        }).ToList();
+
+        var oneDragonConfigs = ListOneDragonConfigNames();
+        var plans = ListPuloniaPlans();
+
+        return new Dictionary<string, object?>
+        {
+            ["tasks"] = soloTasks,
+            ["one_dragon_configs"] = oneDragonConfigs,
+            ["plans"] = plans
+        };
+    }
+
+    public List<string> ListOneDragonConfigNames()
+    {
+        var dir = Global.Absolute(@"User\OneDragon");
+        if (!Directory.Exists(dir)) return new List<string>();
+        return Directory.GetFiles(dir, "*.json")
+            .Select(f => Path.GetFileNameWithoutExtension(f))
+            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    public List<Dictionary<string, object?>> ListPuloniaPlans()
+    {
+        try
+        {
+            return _puloniaStore.ListPlansAsync().GetAwaiter().GetResult()
+                .Select(p => new Dictionary<string, object?>
+                {
+                    ["id"] = p.Id,
+                    ["name"] = p.Name,
+                    ["account_id"] = p.AccountId
+                })
+                .ToList();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "加载 Pulonia 任务计划列表失败");
+            return new List<Dictionary<string, object?>>();
+        }
+    }
+
+    public string ResolveTaskId(string nameOrId)
+    {
+        var key = (nameOrId ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(key)) return "one_dragon";
+
+        if (_soloRegistry.TryGet(key, out var exact)) return exact.TaskId;
+
+        var byLower = _soloRegistry.All.FirstOrDefault(d =>
+            string.Equals(d.TaskId, key, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(d.DisplayName, key, StringComparison.OrdinalIgnoreCase));
+        if (byLower is not null) return byLower.TaskId;
+
+        // 常见别名映射（对齐 CloudGameManager / 快捷指令）
+        return key.ToLowerInvariant() switch
+        {
+            "main" or "daily" or "dailytask" or "一条龙" => "one_dragon",
+            "resin" or "体力" or "体力计划" => "resin_plan",
+            "domain" or "秘境" or "自动秘境" => "auto_domain",
+            "boss" or "首领" or "自动首领讨伐" => "auto_boss",
+            "leyline" or "地脉" or "地脉花" => "auto_ley_line_outcrop",
+            "mail" or "邮件" or "claim_mail_rewards" => "claim_mail",
+            "craft" or "浓缩树脂" or "go_to_crafting_bench" => "craft_condensed_resin",
+            "reward" or "每日奖励" => "claim_daily_rewards",
+            "pot" or "尘歌壶" or "go_to_serenitea_pot" => "serenitea_pot_rewards",
+            "bp" or "纪行" or "claim_battle_pass_rewards" => "claim_battle_pass",
+            "encounter" or "历练点" => "claim_encounter_points",
+            "fight" or "战斗" => "auto_fight",
+            "wood" or "伐木" => "auto_wood",
+            "fish" or "钓鱼" => "auto_fishing",
+            _ => key
+        };
+    }
+
+    public HeadlessRunRecord StartTasks(
+        IEnumerable<string> tasks,
+        string accountTag = "default",
+        string? planId = null,
+        string? oneDragonConfig = null,
+        JObject? taskParameters = null,
+        bool exitBrowserAfter = false,
+        bool notify = false)
+    {
+        var safeAccount = CdpBrowserSession.SanitizeAccountTag(accountTag);
+        var resolvedTasks = tasks
+            .Where(t => !string.IsNullOrWhiteSpace(t))
+            .Select(ResolveTaskId)
+            .ToList();
+
+        if (string.IsNullOrWhiteSpace(planId) && resolvedTasks.Count == 0)
+        {
+            resolvedTasks.Add("one_dragon");
+        }
+
+        // 校验非计划模式下的每个 taskId 是否已注册
+        if (string.IsNullOrWhiteSpace(planId))
+        {
+            foreach (var tid in resolvedTasks)
+            {
+                if (!_soloRegistry.TryGet(tid, out _))
+                {
+                    throw new ArgumentException($"未注册的 BetterGI 任务: {tid}");
+                }
+            }
+        }
+
+        HeadlessRunRecord record;
+        CancellationTokenSource cts;
+        lock (_runLock)
+        {
+            if (_activeRun is not null)
+            {
+                throw new InvalidOperationException($"已有任务正在运行: {_activeRun.CurrentTask} (run_id={_activeRun.RunId})");
+            }
+
+            record = new HeadlessRunRecord
+            {
+                AccountTag = safeAccount,
+                Tasks = resolvedTasks,
+                PlanId = planId,
+                CurrentTask = !string.IsNullOrWhiteSpace(planId) ? $"plan:{planId}" : resolvedTasks[0],
+                Status = "running"
+            };
+            cts = new CancellationTokenSource();
+            _activeRun = record;
+            _activeCts = cts;
+        }
+
+        _ = Task.Run(() => ExecuteRunAsync(record, oneDragonConfig, taskParameters, exitBrowserAfter, notify, cts.Token));
+        return record;
+    }
+
+    private async Task ExecuteRunAsync(
+        HeadlessRunRecord record,
+        string? oneDragonConfig,
+        JObject? taskParameters,
+        bool exitBrowserAfter,
+        bool notify,
+        CancellationToken ct)
+    {
+        try
+        {
+            _logger.LogInformation("开始执行 BetterGI 无头任务 run_id={RunId}, account={Account}, tasks={Tasks}, plan={Plan}",
+                record.RunId, record.AccountTag, string.Join(",", record.Tasks), record.PlanId ?? "-");
+
+            // 1. 准备对应账号的云原神浏览器会话
+            await BrowserSession.EnsureStartedAsync(DataDir, record.AccountTag, navigateIfNeeded: true, ct)
+                .ConfigureAwait(false);
+
+            // 2. 若指定了 Pulonia 任务计划，走 Pulonia 协调器
+            if (!string.IsNullOrWhiteSpace(record.PlanId))
+            {
+                record.CurrentTask = $"plan:{record.PlanId}";
+                var runId = await _puloniaService.EnqueueAsync(new PuloniaTaskRequest
+                {
+                    PlanId = record.PlanId,
+                    Source = "headless_api"
+                }, ct).ConfigureAwait(false);
+                var runView = await _puloniaService.WaitForCompletionAsync(runId, ct).ConfigureAwait(false);
+                if (runView.Status.ToString().Contains("Fail", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException($"Pulonia 计划执行失败 ({runView.Status})");
+                }
+                record.CompletedTasks.Add(record.CurrentTask);
+            }
+            else
+            {
+                // 3. 逐个执行 BetterGI SoloTask
+                foreach (var taskId in record.Tasks)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    record.CurrentTask = taskId;
+
+                    JObject? paramObj = taskParameters is not null ? (JObject)taskParameters.DeepClone() : null;
+                    if (taskId == "one_dragon" && !string.IsNullOrWhiteSpace(oneDragonConfig))
+                    {
+                        paramObj ??= new JObject();
+                        paramObj["config_name"] = oneDragonConfig;
+                    }
+
+                    var descriptor = _soloRegistry.Get(taskId);
+                    var param = paramObj is null
+                        ? descriptor.CreateDefaultParam()
+                        : descriptor.DeserializeParam(paramObj.ToString(Formatting.None));
+
+                    var result = await new TaskRunner().RunSoloTaskAsync(
+                        descriptor,
+                        param,
+                        onStarted: () => { },
+                        config: _configService.Read(),
+                        requestToken: ct).ConfigureAwait(false);
+
+                    if (result.Outcome == SoloTaskRunOutcome.Cancelled)
+                    {
+                        throw new OperationCanceledException(result.ErrorMessage ?? "任务已取消");
+                    }
+                    if (result.Outcome is SoloTaskRunOutcome.Faulted or SoloTaskRunOutcome.Rejected)
+                    {
+                        throw new InvalidOperationException(result.ErrorMessage ?? $"任务 {taskId} 执行失败 ({result.Outcome})");
+                    }
+                    if (result.TaskResult is { Kind: SoloTaskResultKind.Failed })
+                    {
+                        throw new InvalidOperationException(result.TaskResult.Message ?? $"任务 {taskId} 失败 ({result.TaskResult.ReasonCode})");
+                    }
+
+                    record.CompletedTasks.Add(taskId);
+                }
+            }
+
+            record.Status = "succeeded";
+            record.ExitCode = 0;
+            record.FinishedAt = DateTimeOffset.UtcNow.ToString("O");
+            _logger.LogInformation("BetterGI 无头任务执行成功: run_id={RunId}", record.RunId);
+        }
+        catch (OperationCanceledException)
+        {
+            record.Status = "cancelled";
+            record.Error = "任务已停止";
+            record.ExitCode = 130;
+            record.FinishedAt = DateTimeOffset.UtcNow.ToString("O");
+            _logger.LogWarning("BetterGI 无头任务已取消: run_id={RunId}", record.RunId);
+        }
+        catch (Exception ex)
+        {
+            record.Status = "failed";
+            record.Error = ex.GetBaseException().Message;
+            record.ExitCode = 1;
+            record.FinishedAt = DateTimeOffset.UtcNow.ToString("O");
+            _logger.LogError(ex, "BetterGI 无头任务执行失败: run_id={RunId}", record.RunId);
+        }
+        finally
+        {
+            try { InputHub.ReleaseAll(); } catch { }
+            try { await _gameRuntimeService.StopAsync().ConfigureAwait(false); } catch { }
+
+            if (exitBrowserAfter)
+            {
+                try
+                {
+                    await BrowserSession.StopAsync(closeOwnedBrowser: !BrowserSession.IsSharedCdpMode)
+                        .ConfigureAwait(false);
+                }
+                catch { }
+            }
+
+            if (notify)
+            {
+                try
+                {
+                    await SendTestNotificationAsync($"BetterGI 任务{record.Status}: {string.Join(", ", record.Tasks)} {record.Error ?? ""}")
+                        .ConfigureAwait(false);
+                }
+                catch { }
+            }
+
+            lock (_runLock)
+            {
+                _lastRun = record;
+                _history.Insert(0, record);
+                if (_history.Count > 50) _history.RemoveRange(50, _history.Count - 50);
+                if (ReferenceEquals(_activeRun, record))
+                {
+                    _activeRun = null;
+                    _activeCts?.Dispose();
+                    _activeCts = null;
+                }
+            }
+        }
+    }
+
+    public async Task StopActiveTaskAsync()
+    {
+        CancellationTokenSource? cts;
+        lock (_runLock)
+        {
+            cts = _activeCts;
+        }
+
+        try { cts?.Cancel(); } catch { }
+        try { _taskStopService.StopAll(TaskStopReason.UserRequested); } catch { }
+        try { InputHub.ReleaseAll(); } catch { }
+        try { await _gameRuntimeService.StopAsync().ConfigureAwait(false); } catch { }
+    }
+
+    public Dictionary<string, object?> GetTaskStatus()
+    {
+        lock (_runLock)
+        {
+            var cur = _activeRun;
+            var last = cur ?? _lastRun;
+            return new Dictionary<string, object?>
+            {
+                ["running"] = cur is not null,
+                ["run_id"] = last?.RunId,
+                ["status"] = cur is not null ? "running" : (last?.Status ?? "idle"),
+                ["current_task"] = cur?.CurrentTask ?? string.Empty,
+                ["tasks"] = last?.Tasks ?? new List<string>(),
+                ["completed_tasks"] = last?.CompletedTasks ?? new List<string>(),
+                ["account_tag"] = last?.AccountTag ?? BrowserSession.ActiveAccountTag,
+                ["started_at"] = last?.StartedAt,
+                ["finished_at"] = cur is null ? last?.FinishedAt : null,
+                ["last_task"] = _lastRun?.Tasks.FirstOrDefault() ?? _lastRun?.PlanId ?? string.Empty,
+                ["last_error"] = cur is null ? _lastRun?.Error : null,
+                ["last_exit_code"] = cur is null ? _lastRun?.ExitCode : null
+            };
+        }
+    }
+
+    public List<HeadlessRunRecord> ListRuns(int limit = 20)
+    {
+        lock (_runLock)
+        {
+            var list = new List<HeadlessRunRecord>();
+            if (_activeRun is not null) list.Add(_activeRun);
+            list.AddRange(_history.Take(Math.Max(1, limit)));
+            return list;
+        }
+    }
+
+    public HeadlessRunRecord? GetRun(string runId)
+    {
+        lock (_runLock)
+        {
+            if (_activeRun?.RunId == runId) return _activeRun;
+            return _history.FirstOrDefault(r => r.RunId == runId);
+        }
+    }
+
+    public List<string> ListConfigNames()
+    {
+        var names = new List<string> { "config", "headless_settings" };
+        foreach (var od in ListOneDragonConfigNames())
+        {
+            names.Add($"one_dragon:{od}");
+        }
+        return names;
+    }
+
+    public JsonNode ReadConfig(string name, bool maskSecrets = true)
+    {
+        if (string.Equals(name, "headless_settings", StringComparison.OrdinalIgnoreCase))
+        {
+            return SettingsStore.GetSnapshot(maskSecrets);
+        }
+
+        if (name.StartsWith("one_dragon:", StringComparison.OrdinalIgnoreCase))
+        {
+            var odName = name["one_dragon:".Length..];
+            var path = OneDragonFlowConfigStore.GetFilePath(odName);
+            if (!File.Exists(path)) throw new FileNotFoundException($"未找到一条龙配置: {odName}");
+            return JsonNode.Parse(File.ReadAllText(path)) ?? new JsonObject();
+        }
+
+        if (string.Equals(name, "config", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, "config.json", StringComparison.OrdinalIgnoreCase))
+        {
+            var all = _configService.Read();
+            var rawJson = JsonConvert.SerializeObject(all, Formatting.Indented);
+            var node = JsonNode.Parse(rawJson) ?? new JsonObject();
+            if (maskSecrets) MaskSecretNodes(node);
+            return node;
+        }
+
+        throw new FileNotFoundException($"未知的配置名称: {name}");
+    }
+
+    public JsonNode WriteConfig(string name, JsonObject patch)
+    {
+        if (string.Equals(name, "headless_settings", StringComparison.OrdinalIgnoreCase))
+        {
+            return SettingsStore.Update(patch);
+        }
+
+        if (name.StartsWith("one_dragon:", StringComparison.OrdinalIgnoreCase))
+        {
+            var odName = name["one_dragon:".Length..];
+            var path = OneDragonFlowConfigStore.GetFilePath(odName);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, patch.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            return patch;
+        }
+
+        if (string.Equals(name, "config", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, "config.json", StringComparison.OrdinalIgnoreCase))
+        {
+            var all = _configService.Read();
+            var currentObj = JObject.FromObject(all);
+            var incoming = JObject.Parse(patch.ToJsonString());
+            StripMaskedSecrets(incoming);
+            currentObj.Merge(incoming, new JsonMergeSettings
+            {
+                MergeArrayHandling = MergeArrayHandling.Replace,
+                MergeNullValueHandling = MergeNullValueHandling.Ignore
+            });
+            JsonConvert.PopulateObject(currentObj.ToString(Formatting.None), _configService.Get());
+            _configService.Save();
+            return ReadConfig("config", maskSecrets: true);
+        }
+
+        throw new FileNotFoundException($"未知的配置名称: {name}");
+    }
+
+    public JsonObject GetTaskConfig(string taskId)
+    {
+        var resolved = ResolveTaskId(taskId);
+        var sectionName = ResolveConfigSectionName(resolved);
+        var allNode = ReadConfig("config", maskSecrets: true) as JsonObject ?? new JsonObject();
+        if (sectionName is not null && allNode[sectionName] is JsonObject sectionObj)
+        {
+            return new JsonObject
+            {
+                ["task_id"] = resolved,
+                ["section"] = sectionName,
+                ["config"] = sectionObj.DeepClone()
+            };
+        }
+
+        return new JsonObject
+        {
+            ["task_id"] = resolved,
+            ["section"] = sectionName,
+            ["config"] = new JsonObject()
+        };
+    }
+
+    public JsonObject UpdateTaskConfig(string taskId, JsonObject patch)
+    {
+        var resolved = ResolveTaskId(taskId);
+        var sectionName = ResolveConfigSectionName(resolved)
+            ?? throw new ArgumentException($"任务 {resolved} 没有独立全局配置节，请直接编辑 config");
+        var wrapped = new JsonObject { [sectionName] = patch.DeepClone() };
+        WriteConfig("config", wrapped);
+        return GetTaskConfig(resolved);
+    }
+
+    public async Task SendTestNotificationAsync(string message = "BetterGI Headless 测试通知")
+    {
+        var data = new BaseNotificationData
+        {
+            Event = "HeadlessTest",
+            Message = message,
+            Timestamp = DateTime.Now
+        };
+        await _notificationService.NotifyAllNotifiersAsync(data).ConfigureAwait(false);
+    }
+
+    private static string? ResolveConfigSectionName(string taskId) => taskId switch
+    {
+        "auto_domain" => nameof(AllConfig.AutoDomainConfig),
+        "auto_fight" => nameof(AllConfig.AutoFightConfig),
+        "auto_boss" => nameof(AllConfig.AutoBossConfig),
+        "auto_ley_line_outcrop" => nameof(AllConfig.AutoLeyLineOutcropConfig),
+        "auto_stygian_onslaught" => nameof(AllConfig.AutoStygianOnslaughtConfig),
+        "auto_wood" => nameof(AllConfig.AutoWoodConfig),
+        "auto_fishing" => nameof(AllConfig.AutoFishingConfig),
+        "auto_artifact_salvage" => nameof(AllConfig.AutoArtifactSalvageConfig),
+        "auto_genius_invokation" => nameof(AllConfig.AutoGeniusInvokationConfig),
+        "auto_cook" => nameof(AllConfig.AutoCookConfig),
+        _ => null
+    };
+
+    private static void MaskSecretNodes(JsonNode? node)
+    {
+        if (node is JsonObject obj)
+        {
+            foreach (var key in obj.Select(kv => kv.Key).ToList())
+            {
+                var child = obj[key];
+                if (child is JsonValue val && val.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s) && IsSecretKey(key))
+                {
+                    obj[key] = "********";
+                }
+                else
+                {
+                    MaskSecretNodes(child);
+                }
+            }
+        }
+        else if (node is JsonArray arr)
+        {
+            foreach (var item in arr) MaskSecretNodes(item);
+        }
+    }
+
+    private static void StripMaskedSecrets(JToken token)
+    {
+        if (token is JObject obj)
+        {
+            foreach (var prop in obj.Properties().ToList())
+            {
+                if (prop.Value.Type == JTokenType.String && prop.Value.Value<string>() == "********" && IsSecretKey(prop.Name))
+                {
+                    prop.Remove();
+                }
+                else
+                {
+                    StripMaskedSecrets(prop.Value);
+                }
+            }
+        }
+        else if (token is JArray arr)
+        {
+            foreach (var item in arr) StripMaskedSecrets(item);
+        }
+    }
+
+    private static bool IsSecretKey(string key)
+    {
+        var lower = key.ToLowerInvariant();
+        return SecretKeyHints.Any(h => lower.Contains(h, StringComparison.Ordinal));
+    }
+}

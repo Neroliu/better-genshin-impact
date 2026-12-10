@@ -1,0 +1,220 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <AssemblyName>BetterGI.Headless</AssemblyName>
+    <RootNamespace>BetterGenshinImpact</RootNamespace>
+    <Version>0.68.0</Version>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <LangVersion>14.0</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <DefineConstants>$(DefineConstants);BGI_HEADLESS</DefineConstants>
+    <NoWarn>$(NoWarn);CA1416;CS0067;CS0169;CS0618;CS8600;CS8601;CS8602;CS8603;CS8604;CS8618;CS8625;CS8632</NoWarn>
+  </PropertyGroup>
+
+  <!-- 复用主工程资源嵌入 -->
+  <ItemGroup>
+    <EmbeddedResource Include="..\BetterGenshinImpact\Resources\JavaScript\ys-input-inject.js"
+                      LogicalName="BetterGenshinImpact.Resources.JavaScript.ys-input-inject.js" />
+    <EmbeddedResource Include="..\BetterGenshinImpact\Resources\TargetItem\target-item-data.json"
+                      LogicalName="BetterGenshinImpact.Resources.TargetItem.target-item-data.json" />
+  </ItemGroup>
+
+  <!-- 复用 Fischless.GameCapture 跨平台接口（无 WGC/BitBlt/DWM） -->
+  <ItemGroup>
+    <Compile Include="..\Fischless.GameCapture\IGameCapture.cs" Link="Fischless.GameCapture\IGameCapture.cs" />
+    <Compile Include="..\Fischless.GameCapture\GameCaptureFrame.cs" Link="Fischless.GameCapture\GameCaptureFrame.cs" />
+    <Compile Include="..\Fischless.GameCapture\CaptureModes.cs" Link="Fischless.GameCapture\CaptureModes.cs" />
+    <Compile Include="..\Fischless.GameCapture\CaptureModeExtensions.cs" Link="Fischless.GameCapture\CaptureModeExtensions.cs" />
+  </ItemGroup>
+
+  <!-- 零侵入复用 BetterGI 核心业务代码（排除 WPF View/ViewModel、Win32/WebView2 桌面专用文件） -->
+  <ItemGroup>
+    <Compile Include="..\BetterGenshinImpact\Core\**\*.cs" Link="Core\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="..\BetterGenshinImpact\GameTask\**\*.cs" Link="GameTask\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="..\BetterGenshinImpact\Genshin\**\*.cs" Link="Genshin\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="..\BetterGenshinImpact\Helpers\**\*.cs" Link="Helpers\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="..\BetterGenshinImpact\Infrastructure\**\*.cs" Link="Infrastructure\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="..\BetterGenshinImpact\Model\**\*.cs" Link="Model\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="..\BetterGenshinImpact\Pulonia\**\*.cs" Link="Pulonia\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="..\BetterGenshinImpact\Service\**\*.cs" Link="Service\%(RecursiveDir)%(Filename)%(Extension)" />
+
+    <!-- 排除 Windows 桌面 / WPF / WebView2 / 音频环回 / 硬件监控 / 桌面分身专用源码 -->
+    <Compile Remove="..\BetterGenshinImpact\Core\Input\Backends\WebSdk\WebView2InputBridge.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Core\Monitor\**\*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Core\Recorder\*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Core\Script\WebView\**\*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Core\Script\Settings\ScriptSettingsRequestHandler.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Core\Script\ScriptRepoUpdater*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Core\Script\Dependence\HtmlMask.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Core\Script\Dependence\KeyMouseHook.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Core\Recognition\Ncnn\**\*.cs" />
+    <Compile Include="..\BetterGenshinImpact\Core\Recognition\Ncnn\NcnnInterop.cs" Link="Core\Recognition\Ncnn\NcnnInterop.cs" />
+
+    <Compile Remove="..\BetterGenshinImpact\GameTask\AutoSkip\Audio\**\*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\GameTask\AutoSkip\SynopsisDisplayer.cs" />
+    <Compile Remove="..\BetterGenshinImpact\GameTask\QuestVoice\**\*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\GameTask\AutoCombo\**\*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\GameTask\AutoPathing\PathRecorder.cs" />
+    <Compile Remove="..\BetterGenshinImpact\GameTask\QuickTeleport\QuickTeleportTrigger.cs" />
+    <Compile Remove="..\BetterGenshinImpact\GameTask\Music\**\*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\GameTask\AutoMusicGame\**\*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\GameTask\KeyMacro\**\*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\GameTask\GetGridIcons\InventoryCountComparisonTask.cs" />
+    <Compile Remove="..\BetterGenshinImpact\GameTask\GetGridIcons\InventoryCountComparisonParam.cs" />
+    <Compile Remove="..\BetterGenshinImpact\GameTask\AutoDomain\TrainingGuide\Configuration\TrainingGuideDomainOptions.cs" />
+    <Compile Remove="..\BetterGenshinImpact\GameTask\Runtime\WebPage\**\*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\GameTask\Runtime\Win32\**\*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\GameTask\SkillCd\**\*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\GameTask\MapMask\**\*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Core\Recognition\ONNX\InferenceDeviceDiscovery.cs" />
+
+    <Compile Remove="..\BetterGenshinImpact\Helpers\BoundedRichTextBoxSink.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Helpers\OverlayLogDocument.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Helpers\DisplayMonitorHelper.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Helpers\AutoBossCascadingItems.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Helpers\DomainCascadingItems.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Helpers\ResourceHelper.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Helpers\DpiAwareness\**\*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Helpers\Ui\**\*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Helpers\Extensions\BitmapExtension.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Helpers\Extensions\MatExtension.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Helpers\Extensions\DependencyInjectionExtensions.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Helpers\DeviceIdHelper.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Helpers\OsVersionHelper.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Helpers\PrimaryScreen.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Helpers\DpiHelper.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Helpers\Win32\**\*.cs" />
+
+    <Compile Remove="..\BetterGenshinImpact\Infrastructure\WebView\**\*.cs" />
+
+    <Compile Remove="..\BetterGenshinImpact\Model\KeyboardHook.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Model\MouseHook.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Model\HotKey.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Model\HotKeySettingModel.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Model\SettingItem.cs" />
+
+    <Compile Remove="..\BetterGenshinImpact\Pulonia\Services\PuloniaTaskHotkeyValidator.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Pulonia\Services\PuloniaTaskTriggerHost.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Pulonia\Services\PuloniaTaskClipboardService.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Pulonia\Services\PuloniaWindowsCredentialVault.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Pulonia\Services\PuloniaGenshinAccountSwitcher.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Pulonia\Services\PuloniaRepositoryManagementService.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Pulonia\Executors\PuloniaKeyMouseTaskExecutor.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Pulonia\Remote\**\*.cs" />
+
+    <Compile Remove="..\BetterGenshinImpact\Service\ApplicationHostService.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\QuestVoiceService*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\MaskMapPointService.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\HoYoLabMapApiService.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\ChildSession\**\*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\Guide\**\*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\KeyMacro\**\*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\PageService.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\PictureInPictureService.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\CustomHtmlMaskService.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\OverlayMetricsService.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\Model\OverlayMetric\**\*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\RemoteImageService.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\ImageSourceDecoder.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\BannerImageService.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\RecognitionTemplateEditorService.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\UpdateService.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\WindowsNotificationSuppressionService.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\I18n\TExtension.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\AccountRecords\InventoryIconCache.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\Instance\CloudGameStorageAreaProvider.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\Instance\InstanceConnection.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\Instance\InstanceVisualIdentity.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\Instance\WebViewInstanceStore.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\Instance\WebViewInstanceLauncher.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\Instance\MessageHandlers\**\*.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\Instance\InstanceService.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\Instance\InstanceBootstrap.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\Notifier\WindowsUwpNotifier.cs" />
+    <Compile Remove="..\BetterGenshinImpact\Service\ExternalAccess\ExternalAccessHost.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Fischless.WindowsInput\Fischless.WindowsInput.csproj" />
+  </ItemGroup>
+
+  <!-- 跨平台 NuGet 依赖（Linux 原生 OpenCvSharp4 / ONNX Runtime / ClearScript V8 / BetterGI Assets） -->
+  <ItemGroup>
+    <PackageReference Include="Anthropic" Version="12.53.0" />
+    <PackageReference Include="BetterGI.Assets.Map" Version="1.0.28" />
+    <PackageReference Include="BetterGI.Assets.Model" Version="1.0.41" />
+    <PackageReference Include="BetterGI.Assets.Other" Version="1.0.33" />
+    <PackageReference Include="Clipper2" Version="2.0.0" />
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.2.2" />
+    <PackageReference Include="CsTrees" Version="1.0.5" />
+    <PackageReference Include="CsTrees.MEAI" Version="1.0.2" />
+    <PackageReference Include="DeviceId" Version="6.9.0" />
+    <PackageReference Include="HungarianAlgorithm" Version="2.3.5" />
+    <PackageReference Include="LazyCache" Version="2.4.0" />
+    <PackageReference Include="LibGit2Sharp" Version="0.31.0" />
+    <PackageReference Include="MailKit" Version="4.16.0" />
+    <PackageReference Include="Markdig" Version="1.3.2" />
+    <PackageReference Include="Microsoft.ClearScript.V8" Version="7.4.5" />
+    <PackageReference Include="Microsoft.ClearScript.V8.Native.linux-x64" Version="7.4.5" />
+    <PackageReference Include="Microsoft.Extensions.AI" Version="10.6.0" />
+    <PackageReference Include="Microsoft.Extensions.AI.OpenAI" Version="10.6.0" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.21.0" />
+    <PackageReference Include="MimeKit" Version="4.16.0" />
+    <PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.2.0" />
+    <PackageReference Include="NCalc" Version="6.2.0" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <PackageReference Include="OpenccNetLib" Version="1.7.0" />
+    <PackageReference Include="OpenCvSharp4" Version="4.11.0.20250507" />
+    <PackageReference Include="OpenCvSharp4.official.runtime.linux-x64" Version="4.11.0.20250507" />
+    <PackageReference Include="Semver" Version="3.0.0" />
+    <PackageReference Include="Serilog.Extensions.Logging" Version="9.0.1" />
+    <PackageReference Include="Serilog.Sinks.Console" Version="6.0.0" />
+    <PackageReference Include="Serilog.Sinks.File" Version="6.0.0" />
+    <PackageReference Include="SkiaSharp" Version="3.119.4" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" Version="3.119.4" />
+    <PackageReference Include="System.IO.Hashing" Version="10.0.12" />
+    <PackageReference Include="Vanara.PInvoke.NtDll" Version="4.1.3" />
+    <PackageReference Include="Vanara.PInvoke.SHCore" Version="4.1.3" />
+    <PackageReference Include="Vanara.PInvoke.User32" Version="4.1.3" />
+    <PackageReference Include="YamlDotNet" Version="16.3.0" />
+    <PackageReference Include="YoloSharp" Version="6.0.3" />
+  </ItemGroup>
+
+  <!-- 复制所有 BetterGI 运行时模板、识别 JSON、I18n 与默认 User 文件 -->
+  <ItemGroup>
+    <None Include="..\BetterGenshinImpact\GameTask\**\Recognition.json" Link="GameTask\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\AutoFight\Assets\1920x1080\**" Link="GameTask\AutoFight\Assets\1920x1080\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\AutoFight\Assets\combat_avatar.json" Link="GameTask\AutoFight\Assets\combat_avatar.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\GenshinAccountSwitch\Assets\1920x1080\**" Link="GameTask\GenshinAccountSwitch\Assets\1920x1080\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\CharacterDevelopment\Assets\1920x1080\**" Link="GameTask\CharacterDevelopment\Assets\1920x1080\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\AutoFishing\Assets\**" Link="GameTask\AutoFishing\Assets\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\AutoLeyLineOutcrop\Assets\**" Link="GameTask\AutoLeyLineOutcrop\Assets\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\LogParse\Assets\**" Link="GameTask\LogParse\Assets\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\AutoGeniusInvokation\Assets\1920x1080\**" Link="GameTask\AutoGeniusInvokation\Assets\1920x1080\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\AutoGeniusInvokation\Assets\tcg_character_card.json" Link="GameTask\AutoGeniusInvokation\Assets\tcg_character_card.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\AutoPick\Assets\1920x1080\**" Link="GameTask\AutoPick\Assets\1920x1080\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\AutoSkip\Assets\1920x1080\**" Link="GameTask\AutoSkip\Assets\1920x1080\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\AutoSkip\Assets\*.json" Link="GameTask\AutoSkip\Assets\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\AutoTrackPath\Assets\tp.json" Link="GameTask\AutoTrackPath\Assets\tp.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\Common\Element\Assets\1920x1080\**" Link="GameTask\Common\Element\Assets\1920x1080\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\Common\Job\SwitchCharacter\Assets\1920x1080\**" Link="GameTask\Common\Job\SwitchCharacter\Assets\1920x1080\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\Common\Element\Assets\Json\**" Link="GameTask\Common\Element\Assets\Json\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\AutoWood\Assets\1920x1080\**" Link="GameTask\AutoWood\Assets\1920x1080\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\GameLoading\Assets\1920x1080\**" Link="GameTask\GameLoading\Assets\1920x1080\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\QuickTeleport\Assets\1920x1080\**" Link="GameTask\QuickTeleport\Assets\1920x1080\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\QuickSereniteaPot\Assets\1920x1080\**" Link="GameTask\QuickSereniteaPot\Assets\1920x1080\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\AutoEat\Assets\1920x1080\**" Link="GameTask\AutoEat\Assets\1920x1080\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\QuickBuy\Assets\1920x1080\**" Link="GameTask\QuickBuy\Assets\1920x1080\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\QuickClaimReward\Assets\1920x1080\**" Link="GameTask\QuickClaimReward\Assets\1920x1080\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\UseRedeemCode\Assets\1920x1080\**" Link="GameTask\UseRedeemCode\Assets\1920x1080\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\AutoDomain\Assets\1920x1080\**" Link="GameTask\AutoDomain\Assets\1920x1080\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\AutoBoss\Assets\**" Link="GameTask\AutoBoss\Assets\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\GameTask\I18n\*.json" Link="GameTask\I18n\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\BetterGenshinImpact\User\**" Link="User\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="static\**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>
