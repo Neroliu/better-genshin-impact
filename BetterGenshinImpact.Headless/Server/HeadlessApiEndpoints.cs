@@ -46,7 +46,8 @@ public static class HeadlessApiEndpoints
                            || path.Equals("/favicon.ico", StringComparison.OrdinalIgnoreCase);
 
             if (!isPublic && (path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase)
-                              || path.StartsWith("/mcp", StringComparison.OrdinalIgnoreCase)))
+                              || path.StartsWith("/mcp", StringComparison.OrdinalIgnoreCase)
+                              || path.StartsWith("/ws/", StringComparison.OrdinalIgnoreCase)))
             {
                 var configuredToken = runtime.SettingsStore.GetConfiguredAccessToken();
                 if (!HeadlessAuthHelper.IsAuthorized(ctx.Request, configuredToken))
@@ -253,6 +254,10 @@ public static class HeadlessApiEndpoints
             {
                 return Results.Json(ApiEnvelope.Ok(runtime.ReadConfig(Uri.UnescapeDataString(name), maskSecrets: true)));
             }
+            catch (ArgumentException ex)
+            {
+                return Results.Json(ApiEnvelope.Fail(ex.Message), statusCode: 400);
+            }
             catch (FileNotFoundException ex)
             {
                 return Results.Json(ApiEnvelope.Fail(ex.Message), statusCode: 404);
@@ -277,8 +282,15 @@ public static class HeadlessApiEndpoints
 
         app.MapPut("/api/settings", async (HttpRequest req) =>
         {
-            var body = await ReadJsonObjectAsync(req).ConfigureAwait(false);
-            return Results.Json(ApiEnvelope.Ok(runtime.SettingsStore.Update(body), "设置已保存"));
+            try
+            {
+                var body = await ReadJsonObjectAsync(req).ConfigureAwait(false);
+                return Results.Json(ApiEnvelope.Ok(runtime.SettingsStore.Update(body), "设置已保存"));
+            }
+            catch (Exception ex)
+            {
+                return Results.Json(ApiEnvelope.Fail(ex.Message), statusCode: 400);
+            }
         });
 
         // ── 后端控制、截屏与实时日志 SSE ──
@@ -487,6 +499,17 @@ public static class HeadlessApiEndpoints
                 }
             }
             return Results.File(png, "image/png");
+        });
+
+        app.MapGet("/api/cloudgame/login/captcha", async (CancellationToken ct) =>
+        {
+            var st = await runtime.LoginService.GetStatusAsync(ct).ConfigureAwait(false);
+            var active = st.TryGetValue("state", out var stateObj) && string.Equals(stateObj?.ToString(), "login", StringComparison.OrdinalIgnoreCase);
+            return Results.Json(ApiEnvelope.Ok(new
+            {
+                active,
+                has_image = runtime.LoginService.HasCaptchaImage || runtime.BrowserSession.IsConnected
+            }));
         });
 
         app.MapGet("/api/cloudgame/login/captcha/image", async (CancellationToken ct) =>

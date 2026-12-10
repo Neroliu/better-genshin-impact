@@ -1,0 +1,30 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    # Run daily at 00:45 UTC (08:45 UTC+8)
+    - cron: "45 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-refactor-20260930
+  cancel-in-progress: false
+
+jobs:
+  sync-upstream:
+    name: Sync refactor/20260930 from upstream
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge upstream refactor/20260930 into fork
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          gh api \
+            --method POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "/repos/${{ github.repository }}/merge-upstream" \
+            -f branch="refactor/20260930"

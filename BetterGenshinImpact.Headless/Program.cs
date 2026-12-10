@@ -307,7 +307,7 @@ app.Map("/ws/v1/logs", app.Services.GetRequiredService<ExternalLogWebSocketHandl
 app.MapMcp("/mcp");
 
 Log.Information("BetterGI Headless Server 启动监听 http://{Host}:{Port} (dataDir={DataDir}, cdp={CdpMode})",
-    host, port, dataDir, headlessRuntime.BrowserSession.IsSharedCdpMode ? headlessRuntime.BrowserSession.ActiveCdpUrl : "standalone");
+    host, port, dataDir, CdpBrowserSession.ResolveConfiguredCdpUrl() ?? "standalone");
 
 await app.RunAsync().ConfigureAwait(false);
 

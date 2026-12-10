@@ -39,9 +39,10 @@ public sealed class HeadlessSettingsStore
             var copy = JsonNode.Parse(_root.ToJsonString()) as JsonObject ?? CreateDefault();
             if (maskSecrets && copy["server"] is JsonObject srv)
             {
-                var tok = srv["access_token"]?.GetValue<string>() ?? string.Empty;
-                srv["access_token_configured"] = !string.IsNullOrWhiteSpace(tok);
-                srv["access_token"] = string.IsNullOrWhiteSpace(tok) ? "" : "********";
+                var fileTok = srv["access_token"] is JsonValue tokVal && tokVal.TryGetValue<string>(out var s) ? s : string.Empty;
+                var effectiveTok = GetConfiguredAccessToken();
+                srv["access_token_configured"] = !string.IsNullOrWhiteSpace(effectiveTok);
+                srv["access_token"] = string.IsNullOrWhiteSpace(fileTok) ? "" : "********";
             }
             return copy;
         }
@@ -118,7 +119,7 @@ public sealed class HeadlessSettingsStore
     {
         foreach (var kv in patch)
         {
-            if (kv.Key == "access_token" && kv.Value?.GetValue<string>() == "********")
+            if (kv.Key == "access_token" && kv.Value is JsonValue jv && jv.TryGetValue<string>(out var s) && s == "********")
             {
                 continue;
             }

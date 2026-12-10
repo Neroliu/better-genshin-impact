@@ -6,7 +6,7 @@
 # Build: docker build -t better-genshin-impact-headless .
 # Run:   docker compose up -d --build
 
-FROM mcr.microsoft.com/dotnet/sdk:10.0-bookworm-slim AS build
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 
 ARG TARGETARCH=amd64
 WORKDIR /src
@@ -28,7 +28,7 @@ RUN dotnet publish BetterGenshinImpact.Headless/BetterGenshinImpact.Headless.csp
         -o /app/publish
 
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0-bookworm-slim
+FROM mcr.microsoft.com/dotnet/aspnet:10.0
 
 ENV BGI_HOST=0.0.0.0 \
     BGI_PORT=5078 \
@@ -40,6 +40,8 @@ ENV BGI_HOST=0.0.0.0 \
     TZ=Asia/Shanghai
 
 # Install headless Chromium + CJK fonts + OpenCV / ONNX / Skia / ClearScript native system libs + tini
+# Note: mcr.microsoft.com/dotnet/aspnet:10.0 is Debian 13 (Trixie), which already includes ICU,
+# and `chromium` pulls in libasound2t64, libpng16-16t64, libnss3, libgbm1, ATK/GTK/X11 libs.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
@@ -49,23 +51,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libgl1 \
         libglib2.0-0 \
         libgomp1 \
-        libicu72 \
         libjpeg62-turbo \
-        libpng16-16 \
         libtiff6 \
         libwebp7 \
-        libnss3 \
-        libatk1.0-0 \
-        libatk-bridge2.0-0 \
-        libcups2 \
-        libdrm2 \
-        libxkbcommon0 \
-        libxcomposite1 \
-        libxdamage1 \
-        libxfixes3 \
-        libxrandr2 \
-        libgbm1 \
-        libasound2 \
         tini \
     && rm -rf /var/lib/apt/lists/*
 

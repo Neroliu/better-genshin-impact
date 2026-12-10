@@ -13,6 +13,10 @@ permissions:
   contents: write
   packages: write
 
+concurrency:
+  group: headless-docker-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-publish:
     runs-on: ubuntu-latest
@@ -56,6 +60,15 @@ jobs:
               --latest=false
           fi
 
+      - name: Validate docker-compose.yml
+        run: docker compose config -q
+
+      - name: Compute lowercase image name
+        id: meta
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/better-genshin-impact-headless"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -74,15 +87,15 @@ jobs:
           file: ./Dockerfile
           push: true
           tags: |
-            ghcr.io/${{ github.repository_owner }}/better-genshin-impact-headless:latest
-            ghcr.io/${{ github.repository_owner }}/better-genshin-impact-headless:${{ github.sha }}
+            ${{ steps.meta.outputs.image }}:latest
+            ${{ steps.meta.outputs.image }}:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Smoke test Docker image (/api/health & /api/tasks)
         run: |
           docker run -d --name bgi-smoke -p 15078:5078 -e BGI_ACCESS_TOKEN=smoketoken \
-            ghcr.io/${{ github.repository_owner }}/better-genshin-impact-headless:${{ github.sha }}
+            ${{ steps.meta.outputs.image }}:${{ github.sha }}
           trap 'docker logs bgi-smoke || true; docker rm -f bgi-smoke || true' EXIT
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:15078/api/health >/tmp/health.json; then

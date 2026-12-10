@@ -64,7 +64,8 @@ public sealed class HeadlessRuntime
 
     private static readonly string[] SecretKeyHints =
     {
-        "token", "secret", "password", "apikey", "api_key", "webhook", "cookie", "key", "bark", "telegram"
+        "token", "secret", "password", "apikey", "api_key", "secretkey", "accesskey", "appkey",
+        "privatekey", "sendkey", "serverchan", "webhook", "cookie", "bark", "telegram"
     };
 
     public HeadlessRuntime(
@@ -468,7 +469,7 @@ public sealed class HeadlessRuntime
         if (name.StartsWith("one_dragon:", StringComparison.OrdinalIgnoreCase))
         {
             var odName = name["one_dragon:".Length..];
-            var path = OneDragonFlowConfigStore.GetFilePath(odName);
+            var path = ResolveOneDragonConfigPath(odName);
             if (!File.Exists(path)) throw new FileNotFoundException($"未找到一条龙配置: {odName}");
             return JsonNode.Parse(File.ReadAllText(path)) ?? new JsonObject();
         }
@@ -496,9 +497,11 @@ public sealed class HeadlessRuntime
         if (name.StartsWith("one_dragon:", StringComparison.OrdinalIgnoreCase))
         {
             var odName = name["one_dragon:".Length..];
-            var path = OneDragonFlowConfigStore.GetFilePath(odName);
+            var path = ResolveOneDragonConfigPath(odName);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.WriteAllText(path, patch.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            var tmp = path + ".tmp";
+            File.WriteAllText(tmp, patch.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(tmp, path, overwrite: true);
             return patch;
         }
 
@@ -564,6 +567,30 @@ public sealed class HeadlessRuntime
             Timestamp = DateTime.Now
         };
         await _notificationService.NotifyAllNotifiersAsync(data).ConfigureAwait(false);
+    }
+
+    private static string ResolveOneDragonConfigPath(string odName)
+    {
+        var trimmed = (odName ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(trimmed)
+            || trimmed.Contains('/')
+            || trimmed.Contains('\\')
+            || trimmed.Contains("..", StringComparison.Ordinal)
+            || trimmed.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        {
+            throw new ArgumentException($"非法的一条龙配置名称: {odName}");
+        }
+
+        var baseDir = Path.GetFullPath(Global.Absolute(@"User\OneDragon"));
+        var fullPath = Path.GetFullPath(OneDragonFlowConfigStore.GetFilePath(trimmed));
+        var basePrefix = baseDir.EndsWith(Path.DirectorySeparatorChar)
+            ? baseDir
+            : baseDir + Path.DirectorySeparatorChar;
+        if (!fullPath.StartsWith(basePrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException($"配置路径超出允许目录: {odName}");
+        }
+        return fullPath;
     }
 
     private static string? ResolveConfigSectionName(string taskId) => taskId switch

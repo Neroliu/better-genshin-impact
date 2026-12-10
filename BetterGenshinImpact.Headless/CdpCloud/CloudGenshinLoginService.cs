@@ -327,6 +327,8 @@ public sealed class CloudGenshinLoginService
         return await GetStatusAsync(ct).ConfigureAwait(false);
     }
 
+    public bool HasCaptchaImage => _lastCaptchaPng is { Length: > 0 };
+
     public async Task<byte[]> CaptureCaptchaImageAsync(CancellationToken ct = default)
     {
         var png = await _session.CaptureScreenshotBytesAsync("png", 90, ct).ConfigureAwait(false);
