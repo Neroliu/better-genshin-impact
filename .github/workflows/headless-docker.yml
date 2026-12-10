@@ -118,3 +118,4 @@ jobs:
           assert d.get("success") is True and len(tasks) >= 10, d
           print(f"Tasks OK: {len(tasks)} registered tasks")
           '
+          docker exec bgi-smoke /usr/local/bin/chromium-container --version
