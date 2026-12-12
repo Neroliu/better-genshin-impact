@@ -20,8 +20,13 @@ jobs:
     steps:
       - name: Merge upstream refactor/20260930 into fork
         env:
-          GH_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.SYNC_PAT }}
         run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::SYNC_PAT secret is missing. Add a PAT/Actions secret with Contents and Workflows write access."
+            exit 1
+          fi
+
           gh api \
             --method POST \
             -H "Accept: application/vnd.github+json" \
