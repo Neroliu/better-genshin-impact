@@ -25,6 +25,7 @@ public sealed class CdpBrowserSession : IAsyncDisposable
     public const int TargetHeight = 1080;
 
     private readonly ILogger<CdpBrowserSession> _logger;
+    private readonly Func<string?> _cdpUrlResolver;
     private readonly HttpClient _http = new(new HttpClientHandler { UseProxy = false })
     {
         Timeout = TimeSpan.FromSeconds(10)
@@ -47,14 +48,23 @@ public sealed class CdpBrowserSession : IAsyncDisposable
     private CancellationTokenSource? _pollCts;
     private Task? _pollTask;
 
-    public CdpBrowserSession(ILogger<CdpBrowserSession> logger)
+    public CdpBrowserSession(
+        ILogger<CdpBrowserSession> logger,
+        Func<string?>? cdpUrlResolver = null,
+        string poolName = "task")
     {
         _logger = logger;
+        _cdpUrlResolver = cdpUrlResolver ?? ResolveConfiguredCdpUrl;
+        PoolName = string.IsNullOrWhiteSpace(poolName) ? "task" : poolName;
     }
+
+    public string PoolName { get; }
 
     public bool IsConnected => _cdp?.IsConnected == true;
 
-    public bool IsSharedCdpMode => !string.IsNullOrWhiteSpace(ResolveConfiguredCdpUrl());
+    public string? ConfiguredCdpUrl => _cdpUrlResolver();
+
+    public bool IsSharedCdpMode => !string.IsNullOrWhiteSpace(_cdpUrlResolver());
 
     public bool IsGameReady => IsConnected && _isGameReady;
 
@@ -73,6 +83,22 @@ public sealed class CdpBrowserSession : IAsyncDisposable
         var raw = Environment.GetEnvironmentVariable("BGI_CDP_URL")
                   ?? Environment.GetEnvironmentVariable("CGM_BROWSER_CDP_URL");
         return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim().TrimEnd('/');
+    }
+
+    public static string? ResolveConfiguredLoginCdpUrl()
+    {
+        // 显式设置 BGI_LOGIN_CDP_URL="" 时不回退到 CGM_LOGIN_BROWSER_CDP_URL
+        var raw = Environment.GetEnvironmentVariable("BGI_LOGIN_CDP_URL")
+                  ?? Environment.GetEnvironmentVariable("CGM_LOGIN_BROWSER_CDP_URL");
+        return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim().TrimEnd('/');
+    }
+
+    public static bool HasDedicatedLoginCdpUrl()
+    {
+        var loginUrl = ResolveConfiguredLoginCdpUrl();
+        if (string.IsNullOrWhiteSpace(loginUrl)) return false;
+        var taskUrl = ResolveConfiguredCdpUrl();
+        return !string.Equals(loginUrl, taskUrl, StringComparison.OrdinalIgnoreCase);
     }
 
     public static string ResolveProfileRoot(string dataDir)
@@ -129,7 +155,7 @@ public sealed class CdpBrowserSession : IAsyncDisposable
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var configuredCdp = ResolveConfiguredCdpUrl();
+            var configuredCdp = _cdpUrlResolver();
             var profileChanged = !string.Equals(_activeAccountTag, safeTag, StringComparison.Ordinal);
 
             if (IsConnected && !profileChanged)
@@ -148,7 +174,7 @@ public sealed class CdpBrowserSession : IAsyncDisposable
             if (configuredCdp is not null)
             {
                 _activeCdpHttpUrl = configuredCdp;
-                _logger.LogInformation("连接共享 Chromium CDP: {CdpUrl} (account={Account})", _activeCdpHttpUrl, safeTag);
+                _logger.LogInformation("连接共享 Chromium CDP [{Pool}]: {CdpUrl} (account={Account})", PoolName, _activeCdpHttpUrl, safeTag);
             }
             else
             {
@@ -602,4 +628,37 @@ public sealed class CdpBrowserSession : IAsyncDisposable
         _http.Dispose();
         _opLock.Dispose();
     }
+}
+
+/// <summary>
+/// 托管独立登录浏览器会话（当配置 <c>BGI_LOGIN_CDP_URL</c> / <c>CGM_LOGIN_BROWSER_CDP_URL</c> 且与任务 CDP 不同时独立实例化；
+/// 否则无缝复用任务 <see cref="CdpBrowserSession"/> 与 <see cref="CloudGenshinLoginService"/>）。
+/// </summary>
+public sealed class LoginBrowserHolder : IAsyncDisposable
+{
+    public CdpBrowserSession Session { get; }
+    public CloudGenshinLoginService LoginService { get; }
+    public bool IsDedicated { get; }
+
+    public LoginBrowserHolder(
+        CdpBrowserSession taskSession,
+        CloudGenshinLoginService taskLoginService,
+        ILogger<CdpBrowserSession> sessionLogger,
+        ILogger<CloudGenshinLoginService> loginLogger)
+    {
+        if (CdpBrowserSession.HasDedicatedLoginCdpUrl())
+        {
+            IsDedicated = true;
+            Session = new CdpBrowserSession(sessionLogger, CdpBrowserSession.ResolveConfiguredLoginCdpUrl, "login");
+            LoginService = new CloudGenshinLoginService(Session, loginLogger);
+        }
+        else
+        {
+            IsDedicated = false;
+            Session = taskSession;
+            LoginService = taskLoginService;
+        }
+    }
+
+    public ValueTask DisposeAsync() => IsDedicated ? Session.DisposeAsync() : ValueTask.CompletedTask;
 }

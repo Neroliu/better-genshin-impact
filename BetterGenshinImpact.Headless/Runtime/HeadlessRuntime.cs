@@ -88,6 +88,7 @@ public sealed class HeadlessRuntime
         HeadlessLogHub logHub,
         CdpBrowserSession browserSession,
         CloudGenshinLoginService loginService,
+        LoginBrowserHolder loginBrowserHolder,
         RemoteOperatorService operatorService,
         IConfigService configService,
         SoloTaskRegistry soloRegistry,
@@ -104,6 +105,9 @@ public sealed class HeadlessRuntime
         LogHub = logHub;
         BrowserSession = browserSession;
         LoginService = loginService;
+        LoginBrowserSession = loginBrowserHolder.Session;
+        DedicatedLoginService = loginBrowserHolder.LoginService;
+        HasDedicatedLoginBrowser = loginBrowserHolder.IsDedicated;
         OperatorService = operatorService;
         _configService = configService;
         _soloRegistry = soloRegistry;
@@ -121,6 +125,9 @@ public sealed class HeadlessRuntime
     public HeadlessLogHub LogHub { get; }
     public CdpBrowserSession BrowserSession { get; }
     public CloudGenshinLoginService LoginService { get; }
+    public CdpBrowserSession LoginBrowserSession { get; }
+    public CloudGenshinLoginService DedicatedLoginService { get; }
+    public bool HasDedicatedLoginBrowser { get; }
     public RemoteOperatorService OperatorService { get; }
 
     public object ListTasks()

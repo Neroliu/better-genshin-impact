@@ -215,13 +215,17 @@ services.AddSingleton<TaskTriggerDispatcher>();
 services.AddSingleton<GameScreenshotService>();
 services.AddSingleton<TaskSettingsPageViewModel>();
 
-// 云原神 CDP 浏览器与运行环境提供者
+// 云原神 CDP 浏览器与运行环境提供者（支持 task / login 双共享浏览器池隔离）
 var settingsStore = new HeadlessSettingsStore(dataDir);
 services.AddSingleton(settingsStore);
 services.AddSingleton(headlessLogHub);
 services.AddSingleton(externalLogHub);
-services.AddSingleton<CdpBrowserSession>();
+services.AddSingleton(sp => new CdpBrowserSession(
+    sp.GetRequiredService<ILogger<CdpBrowserSession>>(),
+    CdpBrowserSession.ResolveConfiguredCdpUrl,
+    "task"));
 services.AddSingleton<CloudGenshinLoginService>();
+services.AddSingleton<LoginBrowserHolder>();
 services.AddSingleton<RemoteOperatorService>();
 services.AddSingleton<IGameRuntimeProvider>(sp => new CdpRuntimeProvider(
     sp.GetRequiredService<CdpBrowserSession>(),
@@ -278,6 +282,7 @@ services.AddSingleton(sp => new HeadlessRuntime(
     sp.GetRequiredService<HeadlessLogHub>(),
     sp.GetRequiredService<CdpBrowserSession>(),
     sp.GetRequiredService<CloudGenshinLoginService>(),
+    sp.GetRequiredService<LoginBrowserHolder>(),
     sp.GetRequiredService<RemoteOperatorService>(),
     sp.GetRequiredService<IConfigService>(),
     sp.GetRequiredService<SoloTaskRegistry>(),
@@ -327,8 +332,10 @@ HeadlessApiEndpoints.MapAll(app, headlessRuntime, capabilityService);
 app.Map("/ws/v1/logs", app.Services.GetRequiredService<ExternalLogWebSocketHandler>().HandleAsync);
 app.MapMcp("/mcp");
 
-Log.Information("BetterGI Headless Server 启动监听 http://{Host}:{Port} (dataDir={DataDir}, logsDir={LogsDir}, cdp={CdpMode})",
-    host, port, dataDir, effectiveLogDir, CdpBrowserSession.ResolveConfiguredCdpUrl() ?? "standalone");
+Log.Information("BetterGI Headless Server 启动监听 http://{Host}:{Port} (dataDir={DataDir}, logsDir={LogsDir}, cdp={CdpMode}, loginCdp={LoginCdpMode})",
+    host, port, dataDir, effectiveLogDir,
+    CdpBrowserSession.ResolveConfiguredCdpUrl() ?? "standalone",
+    CdpBrowserSession.ResolveConfiguredLoginCdpUrl() ?? "shared-with-task");
 
 try
 {
@@ -383,6 +390,42 @@ static void RunSelfTest(IServiceProvider sp)
     var logPath = Global.Absolute(@"log\selftest.txt");
     if (!Path.GetFullPath(logPath).StartsWith(Path.GetFullPath(Global.LogsPath!), StringComparison.Ordinal))
         throw new InvalidOperationException($"Global.Absolute(log) did not redirect to LogsPath: {logPath}");
+
+    // 4. Dual-browser login CDP URL resolution & SanitizeAccountTag self-check
+    if (CdpBrowserSession.SanitizeAccountTag("user..1") != "user_1"
+        || CdpBrowserSession.SanitizeAccountTag("a中文b") != "a_b"
+        || CdpBrowserSession.SanitizeAccountTag("___") != "default")
+        throw new InvalidOperationException("CdpBrowserSession.SanitizeAccountTag self-test failed");
+
+    var origBgiLogin = Environment.GetEnvironmentVariable("BGI_LOGIN_CDP_URL");
+    var origCgmLogin = Environment.GetEnvironmentVariable("CGM_LOGIN_BROWSER_CDP_URL");
+    var origBgiTask = Environment.GetEnvironmentVariable("BGI_CDP_URL");
+    try
+    {
+        Environment.SetEnvironmentVariable("BGI_CDP_URL", "http://127.0.0.1:9222");
+        Environment.SetEnvironmentVariable("CGM_LOGIN_BROWSER_CDP_URL", "http://127.0.0.1:9223");
+        Environment.SetEnvironmentVariable("BGI_LOGIN_CDP_URL", "");
+        if (CdpBrowserSession.ResolveConfiguredLoginCdpUrl() is not null || CdpBrowserSession.HasDedicatedLoginCdpUrl())
+            throw new InvalidOperationException("Explicit empty BGI_LOGIN_CDP_URL must disable login CDP without falling through");
+
+        Environment.SetEnvironmentVariable("BGI_LOGIN_CDP_URL", null);
+        if (CdpBrowserSession.ResolveConfiguredLoginCdpUrl() != "http://127.0.0.1:9223" || !CdpBrowserSession.HasDedicatedLoginCdpUrl())
+            throw new InvalidOperationException("CGM_LOGIN_BROWSER_CDP_URL fallback self-test failed");
+
+        Environment.SetEnvironmentVariable("BGI_LOGIN_CDP_URL", "http://127.0.0.1:9222/");
+        if (CdpBrowserSession.HasDedicatedLoginCdpUrl())
+            throw new InvalidOperationException("Same task/login CDP URL must not allocate dedicated login session");
+
+        Environment.SetEnvironmentVariable("BGI_LOGIN_CDP_URL", "http://127.0.0.1:9229/");
+        if (CdpBrowserSession.ResolveConfiguredLoginCdpUrl() != "http://127.0.0.1:9229" || !CdpBrowserSession.HasDedicatedLoginCdpUrl())
+            throw new InvalidOperationException("BGI_LOGIN_CDP_URL override self-test failed");
+    }
+    finally
+    {
+        Environment.SetEnvironmentVariable("BGI_LOGIN_CDP_URL", origBgiLogin);
+        Environment.SetEnvironmentVariable("CGM_LOGIN_BROWSER_CDP_URL", origCgmLogin);
+        Environment.SetEnvironmentVariable("BGI_CDP_URL", origBgiTask);
+    }
 
     Console.WriteLine($"SELF-TEST OK: OpenCV={OpenCvSharp.Cv2.GetVersionString()}, ONNX={sessionFactory.Runtime.Engine}, OCR={ocrFactory.ActiveModelName}, LogsPath={Global.LogsPath}");
 }

@@ -82,6 +82,8 @@ public static class HeadlessApiEndpoints
             product = "BetterGI.Headless",
             version = Global.Version ?? "0.68.0",
             browser_connected = runtime.BrowserSession.IsConnected,
+            login_browser_connected = runtime.LoginBrowserSession.IsConnected,
+            has_dedicated_login_browser = runtime.HasDedicatedLoginBrowser,
             game_ready = runtime.BrowserSession.IsGameReady,
             task_running = runtime.GetTaskStatus()["running"]
         })));
@@ -97,6 +99,9 @@ public static class HeadlessApiEndpoints
         app.MapGet("/api/app/system-info", async (CancellationToken ct) =>
         {
             var cloudStatus = await runtime.LoginService.GetStatusAsync(ct).ConfigureAwait(false);
+            var loginCloudStatus = runtime.HasDedicatedLoginBrowser
+                ? await runtime.DedicatedLoginService.GetStatusAsync(ct).ConfigureAwait(false)
+                : cloudStatus;
             return Results.Json(ApiEnvelope.Ok(new
             {
                 product = "BetterGI.Headless",
@@ -105,7 +110,10 @@ public static class HeadlessApiEndpoints
                 dotnet = Environment.Version.ToString(),
                 data_dir = runtime.DataDir,
                 browser_mode = runtime.BrowserSession.IsSharedCdpMode ? "cdp" : "standalone",
+                has_dedicated_login_browser = runtime.HasDedicatedLoginBrowser,
+                login_cdp_url = runtime.LoginBrowserSession.ConfiguredCdpUrl ?? string.Empty,
                 cloudgame = cloudStatus,
+                login_cloudgame = loginCloudStatus,
                 task = runtime.GetTaskStatus()
             }));
         });
@@ -375,13 +383,16 @@ public static class HeadlessApiEndpoints
             }
         });
 
-        app.MapGet("/api/backend/screenshot", async (HttpContext ctx, string? format, int? quality, CancellationToken ct) =>
+        app.MapGet("/api/backend/screenshot", async (HttpContext ctx, string? format, int? quality, string? purpose, CancellationToken ct) =>
         {
             try
             {
                 var fmt = string.Equals(format, "png", StringComparison.OrdinalIgnoreCase) ? "png" : "jpeg";
                 var q = Math.Clamp(quality ?? 85, 10, 100);
-                var bytes = await runtime.BrowserSession.CaptureScreenshotBytesAsync(fmt, q, ct).ConfigureAwait(false);
+                var session = string.Equals(purpose, "login", StringComparison.OrdinalIgnoreCase)
+                    ? runtime.LoginBrowserSession
+                    : runtime.BrowserSession;
+                var bytes = await session.CaptureScreenshotBytesAsync(fmt, q, ct).ConfigureAwait(false);
                 ctx.Response.Headers.CacheControl = "no-store";
                 return Results.File(bytes, fmt == "png" ? "image/png" : "image/jpeg");
             }
@@ -391,9 +402,17 @@ public static class HeadlessApiEndpoints
             }
         });
 
-        // ── 云原神生命周期与登录（对齐 SRA / M7A / OK-WW）──
-        app.MapGet("/api/cloudgame/status", async (CancellationToken ct) =>
-            Results.Json(ApiEnvelope.Ok(await runtime.LoginService.GetStatusAsync(ct).ConfigureAwait(false))));
+        // ── 云原神生命周期与登录（对齐 SRA / M7A / OK-WW，支持双浏览器池 task/login 隔离）──
+        app.MapGet("/api/cloudgame/status", async (string? purpose, CancellationToken ct) =>
+        {
+            var svc = string.Equals(purpose, "login", StringComparison.OrdinalIgnoreCase)
+                ? runtime.DedicatedLoginService
+                : runtime.LoginService;
+            var status = await svc.GetStatusAsync(ct).ConfigureAwait(false);
+            status["has_dedicated_login_browser"] = runtime.HasDedicatedLoginBrowser;
+            status["login_cdp_url"] = runtime.LoginBrowserSession.ConfiguredCdpUrl ?? string.Empty;
+            return Results.Json(ApiEnvelope.Ok(status));
+        });
 
         app.MapPost("/api/cloudgame/start", async (HttpRequest req, CancellationToken ct) =>
         {
@@ -401,8 +420,23 @@ public static class HeadlessApiEndpoints
             {
                 var body = await ReadJsonObjectAsync(req).ConfigureAwait(false);
                 var accountTag = body["account_tag"]?.GetValue<string>() ?? "default";
+                var purpose = NormalizeBrowserPurpose(body["purpose"]?.GetValue<string>(), defaultPurpose: "task");
+                if (purpose == "login")
+                {
+                    await runtime.LoginBrowserSession.EnsureStartedAsync(runtime.DataDir, accountTag, navigateIfNeeded: true, ct).ConfigureAwait(false);
+                    var st = await runtime.DedicatedLoginService.GetStatusAsync(ct).ConfigureAwait(false);
+                    st["purpose"] = purpose;
+                    return Results.Json(ApiEnvelope.Ok(st, "云原神登录浏览器已启动"));
+                }
+
                 await runtime.BrowserSession.EnsureStartedAsync(runtime.DataDir, accountTag, navigateIfNeeded: true, ct).ConfigureAwait(false);
-                return Results.Json(ApiEnvelope.Ok(await runtime.LoginService.GetStatusAsync(ct).ConfigureAwait(false), "云原神浏览器已启动"));
+                if (purpose == "all" && runtime.HasDedicatedLoginBrowser)
+                {
+                    await runtime.LoginBrowserSession.EnsureStartedAsync(runtime.DataDir, accountTag, navigateIfNeeded: true, ct).ConfigureAwait(false);
+                }
+                var taskSt = await runtime.LoginService.GetStatusAsync(ct).ConfigureAwait(false);
+                taskSt["purpose"] = purpose;
+                return Results.Json(ApiEnvelope.Ok(taskSt, "云原神浏览器已启动"));
             }
             catch (Exception ex)
             {
@@ -410,16 +444,46 @@ public static class HeadlessApiEndpoints
             }
         });
 
-        app.MapPost("/api/cloudgame/stop", async (CancellationToken ct) =>
+        app.MapPost("/api/cloudgame/stop", async (HttpRequest req, CancellationToken ct) =>
         {
-            await runtime.BrowserSession.StopAsync(closeOwnedBrowser: !runtime.BrowserSession.IsSharedCdpMode, ct).ConfigureAwait(false);
-            return Results.Json(ApiEnvelope.Ok(new { stopped = true }, "云原神浏览器已停止/断开"));
+            var body = await ReadJsonObjectAsync(req).ConfigureAwait(false);
+            var purpose = NormalizeBrowserPurpose(body["purpose"]?.GetValue<string>(), defaultPurpose: "all");
+            if (purpose == "login")
+            {
+                // 仅分离/停止登录浏览器，绝不干扰正在运行的任务浏览器 (:9222)
+                await runtime.LoginBrowserSession.StopAsync(closeOwnedBrowser: !runtime.LoginBrowserSession.IsSharedCdpMode, ct).ConfigureAwait(false);
+            }
+            else if (purpose == "task")
+            {
+                await runtime.BrowserSession.StopAsync(closeOwnedBrowser: !runtime.BrowserSession.IsSharedCdpMode, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                await runtime.BrowserSession.StopAsync(closeOwnedBrowser: !runtime.BrowserSession.IsSharedCdpMode, ct).ConfigureAwait(false);
+                if (runtime.HasDedicatedLoginBrowser)
+                {
+                    await runtime.LoginBrowserSession.StopAsync(closeOwnedBrowser: !runtime.LoginBrowserSession.IsSharedCdpMode, ct).ConfigureAwait(false);
+                }
+            }
+            return Results.Json(ApiEnvelope.Ok(new
+            {
+                stopped = true,
+                purpose,
+                dedicated_login_browser = runtime.HasDedicatedLoginBrowser
+            }, "云原神浏览器已停止/断开"));
         });
 
-        app.MapPost("/api/cloudgame/reload", async (CancellationToken ct) =>
+        app.MapPost("/api/cloudgame/reload", async (HttpRequest req, CancellationToken ct) =>
         {
             try
             {
+                var body = await ReadJsonObjectAsync(req).ConfigureAwait(false);
+                var purpose = NormalizeBrowserPurpose(body["purpose"]?.GetValue<string>(), defaultPurpose: "task");
+                if (purpose == "login")
+                {
+                    await runtime.LoginBrowserSession.ReloadAsync(ct).ConfigureAwait(false);
+                    return Results.Json(ApiEnvelope.Ok(await runtime.DedicatedLoginService.GetStatusAsync(ct).ConfigureAwait(false), "登录页面已刷新"));
+                }
                 await runtime.BrowserSession.ReloadAsync(ct).ConfigureAwait(false);
                 return Results.Json(ApiEnvelope.Ok(await runtime.LoginService.GetStatusAsync(ct).ConfigureAwait(false), "页面已刷新"));
             }
@@ -436,7 +500,9 @@ public static class HeadlessApiEndpoints
                 var body = await ReadJsonObjectAsync(req).ConfigureAwait(false);
                 var accountTag = body["account_tag"]?.GetValue<string>() ?? "default";
                 var timeout = body["timeout_sec"]?.GetValue<int>() ?? 120;
-                var st = await runtime.LoginService.EnterGameAsync(runtime.DataDir, accountTag, timeout, ct).ConfigureAwait(false);
+                var purpose = NormalizeBrowserPurpose(body["purpose"]?.GetValue<string>(), defaultPurpose: "task");
+                var svc = purpose == "login" ? runtime.DedicatedLoginService : runtime.LoginService;
+                var st = await svc.EnterGameAsync(runtime.DataDir, accountTag, timeout, ct).ConfigureAwait(false);
                 return Results.Json(ApiEnvelope.Ok(st, "已尝试进入云原神"));
             }
             catch (Exception ex)
@@ -449,7 +515,7 @@ public static class HeadlessApiEndpoints
         {
             try
             {
-                var (png, _) = await runtime.LoginService.CaptureQrCodeAsync(runtime.DataDir, account_tag ?? "default", true, ct).ConfigureAwait(false);
+                var (png, _) = await runtime.DedicatedLoginService.CaptureQrCodeAsync(runtime.DataDir, account_tag ?? "default", true, ct).ConfigureAwait(false);
                 ctx.Response.Headers.CacheControl = "no-store";
                 return Results.File(png, "image/png");
             }
@@ -460,7 +526,7 @@ public static class HeadlessApiEndpoints
         });
 
         app.MapGet("/api/cloudgame/login/status", async (CancellationToken ct) =>
-            Results.Json(ApiEnvelope.Ok(await runtime.LoginService.GetStatusAsync(ct).ConfigureAwait(false))));
+            Results.Json(ApiEnvelope.Ok(await runtime.DedicatedLoginService.GetStatusAsync(ct).ConfigureAwait(false))));
 
         app.MapPost("/api/cloudgame/login/open", async (HttpRequest req, CancellationToken ct) =>
         {
@@ -468,7 +534,7 @@ public static class HeadlessApiEndpoints
             {
                 var body = await ReadJsonObjectAsync(req).ConfigureAwait(false);
                 var accountTag = body["account_tag"]?.GetValue<string>() ?? "default";
-                return Results.Json(ApiEnvelope.Ok(await runtime.LoginService.OpenLoginAsync(runtime.DataDir, accountTag, ct).ConfigureAwait(false)));
+                return Results.Json(ApiEnvelope.Ok(await runtime.DedicatedLoginService.OpenLoginAsync(runtime.DataDir, accountTag, ct).ConfigureAwait(false)));
             }
             catch (Exception ex)
             {
@@ -482,7 +548,7 @@ public static class HeadlessApiEndpoints
             {
                 var body = await ReadJsonObjectAsync(req).ConfigureAwait(false);
                 var accountTag = body["account_tag"]?.GetValue<string>() ?? "default";
-                var (png, qrUrl) = await runtime.LoginService.CaptureQrCodeAsync(runtime.DataDir, accountTag, true, ct).ConfigureAwait(false);
+                var (png, qrUrl) = await runtime.DedicatedLoginService.CaptureQrCodeAsync(runtime.DataDir, accountTag, true, ct).ConfigureAwait(false);
                 return Results.Json(ApiEnvelope.Ok(new
                 {
                     has_qrcode = png.Length > 0,
@@ -502,7 +568,7 @@ public static class HeadlessApiEndpoints
             {
                 var body = await ReadJsonObjectAsync(req).ConfigureAwait(false);
                 var accountTag = body["account_tag"]?.GetValue<string>() ?? "default";
-                var (png, qrUrl) = await runtime.LoginService.CaptureQrCodeAsync(runtime.DataDir, accountTag, false, ct).ConfigureAwait(false);
+                var (png, qrUrl) = await runtime.DedicatedLoginService.CaptureQrCodeAsync(runtime.DataDir, accountTag, false, ct).ConfigureAwait(false);
                 return Results.Json(ApiEnvelope.Ok(new { has_qrcode = png.Length > 0, qrcode_url = qrUrl }));
             }
             catch (Exception ex)
@@ -513,12 +579,12 @@ public static class HeadlessApiEndpoints
 
         app.MapGet("/api/cloudgame/login/qrcode/image", async (HttpContext ctx, CancellationToken ct) =>
         {
-            var (png, _) = runtime.LoginService.GetCachedQrCode();
+            var (png, _) = runtime.DedicatedLoginService.GetCachedQrCode();
             if (png is null)
             {
                 try
                 {
-                    (png, _) = await runtime.LoginService.CaptureQrCodeAsync(runtime.DataDir, runtime.BrowserSession.ActiveAccountTag, true, ct).ConfigureAwait(false);
+                    (png, _) = await runtime.DedicatedLoginService.CaptureQrCodeAsync(runtime.DataDir, runtime.LoginBrowserSession.ActiveAccountTag, true, ct).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -531,12 +597,12 @@ public static class HeadlessApiEndpoints
 
         app.MapGet("/api/cloudgame/login/captcha", async (CancellationToken ct) =>
         {
-            var st = await runtime.LoginService.GetStatusAsync(ct).ConfigureAwait(false);
+            var st = await runtime.DedicatedLoginService.GetStatusAsync(ct).ConfigureAwait(false);
             var active = st.TryGetValue("state", out var stateObj) && string.Equals(stateObj?.ToString(), "login", StringComparison.OrdinalIgnoreCase);
             return Results.Json(ApiEnvelope.Ok(new
             {
                 active,
-                has_image = runtime.LoginService.HasCaptchaImage || runtime.BrowserSession.IsConnected
+                has_image = runtime.DedicatedLoginService.HasCaptchaImage || runtime.LoginBrowserSession.IsConnected
             }));
         });
 
@@ -544,7 +610,7 @@ public static class HeadlessApiEndpoints
         {
             try
             {
-                var png = await runtime.LoginService.CaptureCaptchaImageAsync(ct).ConfigureAwait(false);
+                var png = await runtime.DedicatedLoginService.CaptureCaptchaImageAsync(ct).ConfigureAwait(false);
                 ctx.Response.Headers.CacheControl = "no-store";
                 return Results.File(png, "image/png");
             }
@@ -564,7 +630,7 @@ public static class HeadlessApiEndpoints
                 var y = body["y"]?.GetValue<double>() ?? 0;
                 var ex = body["end_x"]?.GetValue<double>();
                 var ey = body["end_y"]?.GetValue<double>();
-                var st = await runtime.LoginService.InteractAtPointAsync(action, x, y, ex, ey, ct).ConfigureAwait(false);
+                var st = await runtime.DedicatedLoginService.InteractAtPointAsync(action, x, y, ex, ey, ct).ConfigureAwait(false);
                 return Results.Json(ApiEnvelope.Ok(st, "交互已执行"));
             }
             catch (Exception err)
@@ -579,7 +645,7 @@ public static class HeadlessApiEndpoints
             {
                 var body = await ReadJsonObjectAsync(req).ConfigureAwait(false);
                 var text = body["text"]?.GetValue<string>() ?? string.Empty;
-                await runtime.LoginService.TypeTextIntoActiveElementAsync(text, ct).ConfigureAwait(false);
+                await runtime.DedicatedLoginService.TypeTextIntoActiveElementAsync(text, ct).ConfigureAwait(false);
                 return Results.Json(ApiEnvelope.Ok(new { typed = text.Length }, "文本已输入"));
             }
             catch (Exception ex)
@@ -627,6 +693,12 @@ public static class HeadlessApiEndpoints
                 return Results.Json(ApiEnvelope.Fail(ex.Message), statusCode: 400);
             }
         });
+    }
+
+    private static string NormalizeBrowserPurpose(string? raw, string defaultPurpose)
+    {
+        var p = (raw ?? string.Empty).Trim().ToLowerInvariant();
+        return p is "login" or "task" or "all" ? p : defaultPurpose;
     }
 
     private static async Task<JsonObject> ReadJsonObjectAsync(HttpRequest req)

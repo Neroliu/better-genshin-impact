@@ -100,6 +100,10 @@ public sealed class CloudGenshinLoginService
 
     public async Task<Dictionary<string, object?>> GetStatusAsync(CancellationToken ct = default)
     {
+        var effectiveCdpUrl = !string.IsNullOrEmpty(_session.ActiveCdpUrl)
+            ? _session.ActiveCdpUrl
+            : (_session.ConfiguredCdpUrl ?? string.Empty);
+
         if (!_session.IsConnected || _session.Client is null)
         {
             return new Dictionary<string, object?>
@@ -108,9 +112,10 @@ public sealed class CloudGenshinLoginService
                 ["state"] = "not_started",
                 ["logged_in"] = false,
                 ["game_ready"] = false,
+                ["pool"] = _session.PoolName,
                 ["account_tag"] = _session.ActiveAccountTag,
                 ["browser_mode"] = _session.IsSharedCdpMode ? "cdp" : "standalone",
-                ["cdp_url"] = _session.ActiveCdpUrl,
+                ["cdp_url"] = effectiveCdpUrl,
                 ["has_qrcode"] = _lastQrPng is not null,
                 ["qrcode_url"] = _lastQrUrl
             };
@@ -139,9 +144,10 @@ public sealed class CloudGenshinLoginService
                 ["aid"] = obj?["aid"]?.GetValue<string>() ?? string.Empty,
                 ["free_minutes"] = freeMin,
                 ["paid_minutes"] = paidMin,
+                ["pool"] = _session.PoolName,
                 ["account_tag"] = _session.ActiveAccountTag,
                 ["browser_mode"] = _session.IsSharedCdpMode ? "cdp" : "standalone",
-                ["cdp_url"] = _session.ActiveCdpUrl,
+                ["cdp_url"] = effectiveCdpUrl,
                 ["has_qrcode"] = _lastQrPng is not null,
                 ["qrcode_url"] = _lastQrUrl,
                 ["qrcode_captured_at"] = _lastQrCapturedAt?.ToString("O")
