@@ -158,12 +158,9 @@ public sealed class CdpBrowserSession : IAsyncDisposable
             var configuredCdp = _cdpUrlResolver();
             var profileChanged = !string.Equals(_activeAccountTag, safeTag, StringComparison.Ordinal);
 
-            if (IsConnected && !profileChanged)
+            if (IsConnected && _inputBridge is not null && !profileChanged)
             {
-                if (_inputBridge is not null)
-                {
-                    await _inputBridge.EnsureInjectedAsync(ct).ConfigureAwait(false);
-                }
+                await _inputBridge.EnsureInjectedAsync(ct).ConfigureAwait(false);
                 return;
             }
 
@@ -171,70 +168,85 @@ public sealed class CdpBrowserSession : IAsyncDisposable
             await DisconnectLockedAsync(killOwnedProcess: profileChanged && configuredCdp is null).ConfigureAwait(false);
 
             _activeAccountTag = safeTag;
-            if (configuredCdp is not null)
+            try
             {
-                _activeCdpHttpUrl = configuredCdp;
-                _logger.LogInformation("连接共享 Chromium CDP [{Pool}]: {CdpUrl} (account={Account})", PoolName, _activeCdpHttpUrl, safeTag);
+                if (configuredCdp is not null)
+                {
+                    _activeCdpHttpUrl = configuredCdp;
+                    _logger.LogInformation("连接共享 Chromium CDP [{Pool}]: {CdpUrl} (account={Account})", PoolName, _activeCdpHttpUrl, safeTag);
+                }
+                else
+                {
+                    await LaunchOwnedChromiumLockedAsync(dataDir, safeTag, ct).ConfigureAwait(false);
+                }
+
+                var (targetId, wsUrl, currentUrl) = await AcquireCloudPageTargetAsync(_activeCdpHttpUrl, ct).ConfigureAwait(false);
+                _activeTargetId = targetId;
+
+                var cdp = new CdpClient(_logger);
+                await cdp.ConnectAsync(new Uri(wsUrl), ct).ConfigureAwait(false);
+                _cdp = cdp;
+
+                await cdp.SendAsync("Page.enable", null, ct).ConfigureAwait(false);
+                await cdp.SendAsync("Runtime.enable", null, ct).ConfigureAwait(false);
+                await cdp.SendAsync("Network.enable", null, ct).ConfigureAwait(false);
+
+                // 强制 1920x1080 CSS & 物理像素视口（1:1 对齐 BetterGI 1080P 模板）
+                await cdp.SendAsync("Emulation.setDeviceMetricsOverride", new
+                {
+                    width = TargetWidth,
+                    height = TargetHeight,
+                    deviceScaleFactor = 1,
+                    mobile = false,
+                    screenWidth = TargetWidth,
+                    screenHeight = TargetHeight
+                }, ct).ConfigureAwait(false);
+
+                // 禁用 Pointer Lock（无头模式下游戏点击画布会请求 Pointer Lock）
+                var ptrLockReg = await cdp.SendAsync("Page.addScriptToEvaluateOnNewDocument", new
+                {
+                    source = """
+                        (() => {
+                          const blocked = () => Promise.reject(new DOMException('Pointer Lock disabled in headless mode.', 'NotAllowedError'));
+                          try { Object.defineProperty(Element.prototype, 'requestPointerLock', { configurable: true, writable: true, value: blocked }); } catch (_) {}
+                        })();
+                        """
+                }, ct).ConfigureAwait(false);
+                _registeredNewDocScriptIds.Clear();
+                if (ptrLockReg?["identifier"]?.GetValue<string>() is { Length: > 0 } ptrLockId)
+                {
+                    _registeredNewDocScriptIds.Add(ptrLockId);
+                }
+
+                // 注入 BetterGI 原生 ys-input-inject.js 与串行分发队列
+                _inputBridge = await CdpWebInputBridge.InstallAsync(cdp, _logger, ct).ConfigureAwait(false);
+                foreach (var sid in _inputBridge.RegisteredScriptIds)
+                {
+                    _registeredNewDocScriptIds.Add(sid);
+                }
+
+                var isOnCloudPage = !string.IsNullOrEmpty(currentUrl)
+                                    && currentUrl.Contains("ys.mihoyo.com/cloud", StringComparison.OrdinalIgnoreCase);
+                if (navigateIfNeeded && !isOnCloudPage)
+                {
+                    _logger.LogInformation("导航至云原神网页版: {Url}", CloudGenshinUrl);
+                    await cdp.SendAsync("Page.navigate", new { url = CloudGenshinUrl }, ct).ConfigureAwait(false);
+                }
+
+                StartStatusPollingLocked();
             }
-            else
+            catch (OperationCanceledException)
             {
-                await LaunchOwnedChromiumLockedAsync(dataDir, safeTag, ct).ConfigureAwait(false);
+                await DisconnectLockedAsync(killOwnedProcess: configuredCdp is null).ConfigureAwait(false);
+                throw;
             }
-
-            var (targetId, wsUrl, currentUrl) = await AcquireCloudPageTargetAsync(_activeCdpHttpUrl, ct).ConfigureAwait(false);
-            _activeTargetId = targetId;
-
-            var cdp = new CdpClient(_logger);
-            await cdp.ConnectAsync(new Uri(wsUrl), ct).ConfigureAwait(false);
-            _cdp = cdp;
-
-            await cdp.SendAsync("Page.enable", null, ct).ConfigureAwait(false);
-            await cdp.SendAsync("Runtime.enable", null, ct).ConfigureAwait(false);
-            await cdp.SendAsync("Network.enable", null, ct).ConfigureAwait(false);
-
-            // 强制 1920x1080 CSS & 物理像素视口（1:1 对齐 BetterGI 1080P 模板）
-            await cdp.SendAsync("Emulation.setDeviceMetricsOverride", new
+            catch (Exception ex)
             {
-                width = TargetWidth,
-                height = TargetHeight,
-                deviceScaleFactor = 1,
-                mobile = false,
-                screenWidth = TargetWidth,
-                screenHeight = TargetHeight
-            }, ct).ConfigureAwait(false);
-
-            // 禁用 Pointer Lock（无头模式下游戏点击画布会请求 Pointer Lock）
-            var ptrLockReg = await cdp.SendAsync("Page.addScriptToEvaluateOnNewDocument", new
-            {
-                source = """
-                    (() => {
-                      const blocked = () => Promise.reject(new DOMException('Pointer Lock disabled in headless mode.', 'NotAllowedError'));
-                      try { Object.defineProperty(Element.prototype, 'requestPointerLock', { configurable: true, writable: true, value: blocked }); } catch (_) {}
-                    })();
-                    """
-            }, ct).ConfigureAwait(false);
-            _registeredNewDocScriptIds.Clear();
-            if (ptrLockReg?["identifier"]?.GetValue<string>() is { Length: > 0 } ptrLockId)
-            {
-                _registeredNewDocScriptIds.Add(ptrLockId);
+                await DisconnectLockedAsync(killOwnedProcess: configuredCdp is null).ConfigureAwait(false);
+                var detail = ex.GetBaseException().Message;
+                _logger.LogError(ex, "连接或初始化云原神 CDP [{Pool}] ({CdpUrl}) 失败: {Detail}", PoolName, _activeCdpHttpUrl, detail);
+                throw new InvalidOperationException($"连接或初始化云原神浏览器 [{PoolName}] ({_activeCdpHttpUrl}) 失败: {detail}", ex);
             }
-
-            // 注入 BetterGI 原生 ys-input-inject.js 与串行分发队列
-            _inputBridge = await CdpWebInputBridge.InstallAsync(cdp, _logger, ct).ConfigureAwait(false);
-            foreach (var sid in _inputBridge.RegisteredScriptIds)
-            {
-                _registeredNewDocScriptIds.Add(sid);
-            }
-
-            var isOnCloudPage = !string.IsNullOrEmpty(currentUrl)
-                                && currentUrl.Contains("ys.mihoyo.com/cloud", StringComparison.OrdinalIgnoreCase);
-            if (navigateIfNeeded && !isOnCloudPage)
-            {
-                _logger.LogInformation("导航至云原神网页版: {Url}", CloudGenshinUrl);
-                await cdp.SendAsync("Page.navigate", new { url = CloudGenshinUrl }, ct).ConfigureAwait(false);
-            }
-
-            StartStatusPollingLocked();
         }
         finally
         {
@@ -377,10 +389,15 @@ public sealed class CdpBrowserSession : IAsyncDisposable
         {
             "--remote-debugging-address=127.0.0.1",
             $"--remote-debugging-port={_ownedCdpPort}",
+            "--remote-allow-origins=*",
             $"--user-data-dir={profileDir}",
             $"--window-size={TargetWidth},{TargetHeight}",
             "--no-first-run",
             "--no-default-browser-check",
+            "--disable-blink-features=AutomationControlled",
+            "--force-device-scale-factor=1",
+            "--force-color-profile=srgb",
+            "--webrtc-ip-handling-policy=default",
             "--disable-background-networking",
             "--disable-background-timer-throttling",
             "--disable-renderer-backgrounding",
@@ -435,6 +452,7 @@ public sealed class CdpBrowserSession : IAsyncDisposable
 
         // 等待 CDP 端口就绪
         var deadline = Environment.TickCount64 + 20_000;
+        string? lastProbeError = null;
         while (Environment.TickCount64 < deadline)
         {
             ct.ThrowIfCancellationRequested();
@@ -454,23 +472,38 @@ public sealed class CdpBrowserSession : IAsyncDisposable
                 {
                     return;
                 }
+                lastProbeError = $"HTTP {(int)resp.StatusCode}";
             }
-            catch { }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                lastProbeError = ex.GetBaseException().Message;
+            }
 
             await Task.Delay(250, ct).ConfigureAwait(false);
         }
 
-        throw new TimeoutException($"等待 Chromium CDP 就绪超时 ({_activeCdpHttpUrl})");
+        string timeoutStderr;
+        lock (_stderrLock)
+        {
+            timeoutStderr = string.Join(" | ", _ownedBrowserStderrTail);
+        }
+        throw new TimeoutException(
+            $"等待 Chromium CDP 就绪超时 ({_activeCdpHttpUrl}, last_probe={lastProbeError ?? "none"}, stderr={timeoutStderr})");
     }
 
     private async Task<(string TargetId, string WsUrl, string CurrentUrl)> AcquireCloudPageTargetAsync(
         string cdpHttpUrl,
         CancellationToken ct)
     {
-        var listJson = await _http.GetStringAsync($"{cdpHttpUrl}/json/list", ct).ConfigureAwait(false);
+        using var listResp = await _http.GetAsync($"{cdpHttpUrl}/json/list", ct).ConfigureAwait(false);
+        var listJson = await listResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (!listResp.IsSuccessStatusCode)
+        {
+            throw new InvalidOperationException($"查询 CDP 页面列表失败 (HTTP {(int)listResp.StatusCode}): {listJson}");
+        }
         var list = JsonNode.Parse(listJson) as JsonArray ?? new JsonArray();
 
-        // 优先复用已打开的云原神页面，其次复用任意空白/普通 page
+        // 优先复用已打开的云原神页面，其次复用普通空白/网页 page（跳过 devtools:// 与扩展页）
         JsonObject? cloudTarget = null;
         JsonObject? fallbackPage = null;
         foreach (var item in list.OfType<JsonObject>())
@@ -482,6 +515,11 @@ public sealed class CdpBrowserSession : IAsyncDisposable
                 continue;
             }
             var url = item["url"]?.GetValue<string>() ?? string.Empty;
+            if (url.StartsWith("devtools://", StringComparison.OrdinalIgnoreCase)
+                || url.StartsWith("chrome-extension://", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
             if (url.Contains("ys.mihoyo.com/cloud", StringComparison.OrdinalIgnoreCase))
             {
                 cloudTarget = item;
@@ -497,16 +535,24 @@ public sealed class CdpBrowserSession : IAsyncDisposable
             using var putReq = new HttpRequestMessage(HttpMethod.Put, $"{cdpHttpUrl}/json/new?about:blank");
             using var putResp = await _http.SendAsync(putReq, ct).ConfigureAwait(false);
             string body;
+            int statusCode;
             if ((int)putResp.StatusCode == 405)
             {
-                body = await _http.GetStringAsync($"{cdpHttpUrl}/json/new?about:blank", ct).ConfigureAwait(false);
+                using var getResp = await _http.GetAsync($"{cdpHttpUrl}/json/new?about:blank", ct).ConfigureAwait(false);
+                statusCode = (int)getResp.StatusCode;
+                body = await getResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             }
             else
             {
+                statusCode = (int)putResp.StatusCode;
                 body = await putResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             }
+            if (statusCode < 200 || statusCode >= 300)
+            {
+                throw new InvalidOperationException($"创建 Chromium 标签页失败 (HTTP {statusCode}): {body}");
+            }
             chosen = JsonNode.Parse(body) as JsonObject
-                ?? throw new InvalidOperationException($"创建 Chromium 标签页失败: {body}");
+                ?? throw new InvalidOperationException($"创建 Chromium 标签页返回无效 JSON: {body}");
         }
 
         var id = chosen["id"]?.GetValue<string>() ?? string.Empty;

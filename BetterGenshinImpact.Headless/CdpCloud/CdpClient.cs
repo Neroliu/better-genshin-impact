@@ -31,6 +31,8 @@ public sealed class CdpClient : IAsyncDisposable
     {
         _logger = logger;
         _ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
+        // CDP 仅连接本机回环调试端口，禁用 Proxy 避免受 HTTP_PROXY/ALL_PROXY/AppWebProxy 干扰
+        _ws.Options.Proxy = null;
     }
 
     public bool IsConnected => !_disposed && _ws.State == WebSocketState.Open;
