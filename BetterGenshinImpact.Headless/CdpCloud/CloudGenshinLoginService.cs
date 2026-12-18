@@ -22,6 +22,7 @@ public sealed class CloudGenshinLoginService
     private string _lastQrUrl = string.Empty;
     private DateTimeOffset? _lastQrCapturedAt;
     private byte[]? _lastCaptchaPng;
+    private string _cachedAccountTag = string.Empty;
 
     private const string InspectStateJs = """
         (() => {
@@ -98,6 +99,25 @@ public sealed class CloudGenshinLoginService
         _logger = logger;
     }
 
+    public void ClearCache()
+    {
+        _lastQrPng = null;
+        _lastQrUrl = string.Empty;
+        _lastQrCapturedAt = null;
+        _lastCaptchaPng = null;
+        _cachedAccountTag = string.Empty;
+    }
+
+    private void ClearCacheIfAccountChanged(string accountTag)
+    {
+        var safeTag = CdpBrowserSession.SanitizeAccountTag(accountTag);
+        if ((!string.IsNullOrEmpty(_cachedAccountTag) && !string.Equals(_cachedAccountTag, safeTag, StringComparison.Ordinal))
+            || !string.Equals(_session.ActiveAccountTag, safeTag, StringComparison.Ordinal))
+        {
+            ClearCache();
+        }
+    }
+
     public async Task<Dictionary<string, object?>> GetStatusAsync(CancellationToken ct = default)
     {
         var effectiveCdpUrl = !string.IsNullOrEmpty(_session.ActiveCdpUrl)
@@ -170,6 +190,7 @@ public sealed class CloudGenshinLoginService
 
     public async Task<Dictionary<string, object?>> OpenLoginAsync(string dataDir, string accountTag = "default", CancellationToken ct = default)
     {
+        ClearCacheIfAccountChanged(accountTag);
         await _session.EnsureStartedAsync(dataDir, accountTag, navigateIfNeeded: true, ct).ConfigureAwait(false);
         var cdp = _session.Client!;
 
@@ -232,6 +253,7 @@ public sealed class CloudGenshinLoginService
         _lastQrPng = png;
         _lastQrUrl = decoded;
         _lastQrCapturedAt = DateTimeOffset.UtcNow;
+        _cachedAccountTag = CdpBrowserSession.SanitizeAccountTag(accountTag);
         return (png, decoded);
     }
 
@@ -255,7 +277,15 @@ public sealed class CloudGenshinLoginService
         return Convert.FromBase64String(b64);
     }
 
-    public (byte[]? PngBytes, string QrUrl) GetCachedQrCode() => (_lastQrPng, _lastQrUrl);
+    public (byte[]? PngBytes, string QrUrl) GetCachedQrCode()
+    {
+        if (!string.IsNullOrEmpty(_cachedAccountTag)
+            && !string.Equals(_cachedAccountTag, _session.ActiveAccountTag, StringComparison.Ordinal))
+        {
+            ClearCache();
+        }
+        return (_lastQrPng, _lastQrUrl);
+    }
 
     public async Task<Dictionary<string, object?>> EnterGameAsync(
         string dataDir,
@@ -263,7 +293,9 @@ public sealed class CloudGenshinLoginService
         int waitTimeoutSec = 120,
         CancellationToken ct = default)
     {
+        ClearCacheIfAccountChanged(accountTag);
         await _session.EnsureStartedAsync(dataDir, accountTag, navigateIfNeeded: true, ct).ConfigureAwait(false);
+        await _session.EnsureInputBridgeAsync(ct).ConfigureAwait(false);
         var cdp = _session.Client!;
 
         const string clickEnterJs = """
@@ -348,6 +380,7 @@ public sealed class CloudGenshinLoginService
 
         await Task.Delay(400, ct).ConfigureAwait(false);
         _lastCaptchaPng = await _session.CaptureScreenshotBytesAsync("png", 90, ct).ConfigureAwait(false);
+        _cachedAccountTag = _session.ActiveAccountTag;
         return await GetStatusAsync(ct).ConfigureAwait(false);
     }
 
@@ -357,6 +390,7 @@ public sealed class CloudGenshinLoginService
     {
         var png = await _session.CaptureScreenshotBytesAsync("png", 90, ct).ConfigureAwait(false);
         _lastCaptchaPng = png;
+        _cachedAccountTag = _session.ActiveAccountTag;
         return png;
     }
 

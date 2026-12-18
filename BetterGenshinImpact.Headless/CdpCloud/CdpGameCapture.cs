@@ -20,6 +20,7 @@ public sealed class CdpGameCapture : IGameCapture
     private readonly ILogger _logger;
     private readonly int _targetWidth;
     private readonly int _targetHeight;
+    private readonly IDisposable _screencastSubscription;
     private readonly object _frameLock = new();
     private Mat? _latestFrame;
     private long _latestFrameTicks;
@@ -32,7 +33,7 @@ public sealed class CdpGameCapture : IGameCapture
         _logger = logger;
         _targetWidth = targetWidth;
         _targetHeight = targetHeight;
-        _cdp.OnEvent("Page.screencastFrame", OnScreencastFrame);
+        _screencastSubscription = _cdp.OnEvent("Page.screencastFrame", OnScreencastFrame);
     }
 
     public bool IsCapturing => _isCapturing && !_disposed && _cdp.IsConnected;
@@ -201,6 +202,7 @@ public sealed class CdpGameCapture : IGameCapture
     {
         if (_disposed) return;
         _disposed = true;
+        _screencastSubscription.Dispose();
         Stop();
         lock (_frameLock)
         {

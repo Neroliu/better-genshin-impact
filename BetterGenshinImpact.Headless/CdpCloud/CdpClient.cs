@@ -17,11 +17,12 @@ namespace BetterGenshinImpact.Headless.CdpCloud;
 /// </summary>
 public sealed class CdpClient : IAsyncDisposable
 {
+    private const int MaxRetainedBufferCapacity = 512 * 1024;
     private readonly ClientWebSocket _ws = new();
     private readonly ILogger _logger;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private readonly ConcurrentDictionary<int, TaskCompletionSource<JsonNode?>> _pending = new();
-    private readonly ConcurrentDictionary<string, ConcurrentBag<Action<JsonObject>>> _eventHandlers = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<Guid, Action<JsonObject>>> _eventHandlers = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _loopCts = new();
     private Task? _receiveTask;
     private int _nextId;
@@ -45,10 +46,40 @@ public sealed class CdpClient : IAsyncDisposable
         _receiveTask = Task.Run(() => ReceiveLoopAsync(_loopCts.Token), CancellationToken.None);
     }
 
-    public void OnEvent(string method, Action<JsonObject> handler)
+    public IDisposable OnEvent(string method, Action<JsonObject> handler)
     {
-        var bag = _eventHandlers.GetOrAdd(method, _ => new ConcurrentBag<Action<JsonObject>>());
-        bag.Add(handler);
+        var token = Guid.NewGuid();
+        var map = _eventHandlers.GetOrAdd(method, _ => new ConcurrentDictionary<Guid, Action<JsonObject>>());
+        map[token] = handler;
+        return new EventSubscription(this, method, token);
+    }
+
+    public void OffEvent(string method, Guid token)
+    {
+        if (_eventHandlers.TryGetValue(method, out var map))
+        {
+            map.TryRemove(token, out _);
+        }
+    }
+
+    private sealed class EventSubscription : IDisposable
+    {
+        private CdpClient? _client;
+        private readonly string _method;
+        private readonly Guid _token;
+
+        public EventSubscription(CdpClient client, string method, Guid token)
+        {
+            _client = client;
+            _method = method;
+            _token = token;
+        }
+
+        public void Dispose()
+        {
+            var client = Interlocked.Exchange(ref _client, null);
+            client?.OffEvent(_method, _token);
+        }
     }
 
     public async Task<JsonNode?> SendAsync(
@@ -137,6 +168,10 @@ public sealed class CdpClient : IAsyncDisposable
             while (!ct.IsCancellationRequested && _ws.State == WebSocketState.Open)
             {
                 ms.SetLength(0);
+                if (ms.Capacity > MaxRetainedBufferCapacity)
+                {
+                    ms.Capacity = 0;
+                }
                 WebSocketReceiveResult result;
                 do
                 {
@@ -189,7 +224,7 @@ public sealed class CdpClient : IAsyncDisposable
                     if (_eventHandlers.TryGetValue(methodName, out var handlers))
                     {
                         var evtParams = msg["params"] as JsonObject ?? new JsonObject();
-                        foreach (var handler in handlers)
+                        foreach (var handler in handlers.Values)
                         {
                             try
                             {
@@ -244,6 +279,7 @@ public sealed class CdpClient : IAsyncDisposable
             try { await _receiveTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
         }
 
+        _eventHandlers.Clear();
         _ws.Dispose();
         _sendLock.Dispose();
         _loopCts.Dispose();

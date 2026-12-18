@@ -310,6 +310,7 @@ public static class HeadlessApiEndpoints
                 var body = await ReadJsonObjectAsync(req).ConfigureAwait(false);
                 var accountTag = body["account_tag"]?.GetValue<string>() ?? runtime.BrowserSession.ActiveAccountTag;
                 await runtime.StopActiveTaskAsync().ConfigureAwait(false);
+                runtime.LoginService.ClearCache();
                 await runtime.BrowserSession.StopAsync(closeOwnedBrowser: !runtime.BrowserSession.IsSharedCdpMode, ct).ConfigureAwait(false);
                 await runtime.BrowserSession.EnsureStartedAsync(runtime.DataDir, accountTag, navigateIfNeeded: true, ct).ConfigureAwait(false);
                 return Results.Json(ApiEnvelope.Ok(await runtime.LoginService.GetStatusAsync(ct).ConfigureAwait(false), "浏览器会话已重启"));
@@ -323,6 +324,7 @@ public static class HeadlessApiEndpoints
         app.MapPost("/api/backend/stop", async (CancellationToken ct) =>
         {
             await runtime.StopActiveTaskAsync().ConfigureAwait(false);
+            runtime.LoginService.ClearCache();
             await runtime.BrowserSession.StopAsync(closeOwnedBrowser: !runtime.BrowserSession.IsSharedCdpMode, ct).ConfigureAwait(false);
             return Results.Json(ApiEnvelope.Ok(new { stopped = true }, "已停止任务并断开浏览器"));
         });
@@ -420,18 +422,31 @@ public static class HeadlessApiEndpoints
             {
                 var body = await ReadJsonObjectAsync(req).ConfigureAwait(false);
                 var accountTag = body["account_tag"]?.GetValue<string>() ?? "default";
+                var safeAccount = CdpBrowserSession.SanitizeAccountTag(accountTag);
                 var purpose = NormalizeBrowserPurpose(body["purpose"]?.GetValue<string>(), defaultPurpose: "task");
                 if (purpose == "login")
                 {
+                    if (!string.Equals(runtime.LoginBrowserSession.ActiveAccountTag, safeAccount, StringComparison.Ordinal))
+                    {
+                        runtime.DedicatedLoginService.ClearCache();
+                    }
                     await runtime.LoginBrowserSession.EnsureStartedAsync(runtime.DataDir, accountTag, navigateIfNeeded: true, ct).ConfigureAwait(false);
                     var st = await runtime.DedicatedLoginService.GetStatusAsync(ct).ConfigureAwait(false);
                     st["purpose"] = purpose;
                     return Results.Json(ApiEnvelope.Ok(st, "云原神登录浏览器已启动"));
                 }
 
+                if (!string.Equals(runtime.BrowserSession.ActiveAccountTag, safeAccount, StringComparison.Ordinal))
+                {
+                    runtime.LoginService.ClearCache();
+                }
                 await runtime.BrowserSession.EnsureStartedAsync(runtime.DataDir, accountTag, navigateIfNeeded: true, ct).ConfigureAwait(false);
                 if (purpose == "all" && runtime.HasDedicatedLoginBrowser)
                 {
+                    if (!string.Equals(runtime.LoginBrowserSession.ActiveAccountTag, safeAccount, StringComparison.Ordinal))
+                    {
+                        runtime.DedicatedLoginService.ClearCache();
+                    }
                     await runtime.LoginBrowserSession.EnsureStartedAsync(runtime.DataDir, accountTag, navigateIfNeeded: true, ct).ConfigureAwait(false);
                 }
                 var taskSt = await runtime.LoginService.GetStatusAsync(ct).ConfigureAwait(false);
@@ -451,17 +466,21 @@ public static class HeadlessApiEndpoints
             if (purpose == "login")
             {
                 // 仅分离/停止登录浏览器，绝不干扰正在运行的任务浏览器 (:9222)
+                runtime.DedicatedLoginService.ClearCache();
                 await runtime.LoginBrowserSession.StopAsync(closeOwnedBrowser: !runtime.LoginBrowserSession.IsSharedCdpMode, ct).ConfigureAwait(false);
             }
             else if (purpose == "task")
             {
+                runtime.LoginService.ClearCache();
                 await runtime.BrowserSession.StopAsync(closeOwnedBrowser: !runtime.BrowserSession.IsSharedCdpMode, ct).ConfigureAwait(false);
             }
             else
             {
+                runtime.LoginService.ClearCache();
                 await runtime.BrowserSession.StopAsync(closeOwnedBrowser: !runtime.BrowserSession.IsSharedCdpMode, ct).ConfigureAwait(false);
                 if (runtime.HasDedicatedLoginBrowser)
                 {
+                    runtime.DedicatedLoginService.ClearCache();
                     await runtime.LoginBrowserSession.StopAsync(closeOwnedBrowser: !runtime.LoginBrowserSession.IsSharedCdpMode, ct).ConfigureAwait(false);
                 }
             }

@@ -60,6 +60,8 @@ public sealed class CdpBrowserSession : IAsyncDisposable
 
     public string PoolName { get; }
 
+    private bool IsLoginOnlyPool => string.Equals(PoolName, "login", StringComparison.OrdinalIgnoreCase);
+
     public bool IsConnected => _cdp?.IsConnected == true;
 
     public string? ConfiguredCdpUrl => _cdpUrlResolver();
@@ -158,14 +160,17 @@ public sealed class CdpBrowserSession : IAsyncDisposable
             var configuredCdp = _cdpUrlResolver();
             var profileChanged = !string.Equals(_activeAccountTag, safeTag, StringComparison.Ordinal);
 
-            if (IsConnected && _inputBridge is not null && !profileChanged)
+            if (IsConnected && !profileChanged && (IsLoginOnlyPool || _inputBridge is not null))
             {
-                await _inputBridge.EnsureInjectedAsync(ct).ConfigureAwait(false);
+                if (_inputBridge is not null)
+                {
+                    await _inputBridge.EnsureInjectedAsync(ct).ConfigureAwait(false);
+                }
                 return;
             }
 
-            // 账号切换或断线重连：先清理旧连接（共享模式下不杀 Chromium 进程）
-            await DisconnectLockedAsync(killOwnedProcess: profileChanged && configuredCdp is null).ConfigureAwait(false);
+            // 账号切换或断线重连：先清理旧连接（共享模式下不杀 Chromium 进程；独立模式下重连前释放旧托管进程）
+            await DisconnectLockedAsync(killOwnedProcess: configuredCdp is null).ConfigureAwait(false);
 
             _activeAccountTag = safeTag;
             try
@@ -184,12 +189,19 @@ public sealed class CdpBrowserSession : IAsyncDisposable
                 _activeTargetId = targetId;
 
                 var cdp = new CdpClient(_logger);
-                await cdp.ConnectAsync(new Uri(wsUrl), ct).ConfigureAwait(false);
+                try
+                {
+                    await cdp.ConnectAsync(new Uri(wsUrl), ct).ConfigureAwait(false);
+                }
+                catch
+                {
+                    await cdp.DisposeAsync().ConfigureAwait(false);
+                    throw;
+                }
                 _cdp = cdp;
 
                 await cdp.SendAsync("Page.enable", null, ct).ConfigureAwait(false);
                 await cdp.SendAsync("Runtime.enable", null, ct).ConfigureAwait(false);
-                await cdp.SendAsync("Network.enable", null, ct).ConfigureAwait(false);
 
                 // 强制 1920x1080 CSS & 物理像素视口（1:1 对齐 BetterGI 1080P 模板）
                 await cdp.SendAsync("Emulation.setDeviceMetricsOverride", new
@@ -218,11 +230,14 @@ public sealed class CdpBrowserSession : IAsyncDisposable
                     _registeredNewDocScriptIds.Add(ptrLockId);
                 }
 
-                // 注入 BetterGI 原生 ys-input-inject.js 与串行分发队列
-                _inputBridge = await CdpWebInputBridge.InstallAsync(cdp, _logger, ct).ConfigureAwait(false);
-                foreach (var sid in _inputBridge.RegisteredScriptIds)
+                if (!IsLoginOnlyPool)
                 {
-                    _registeredNewDocScriptIds.Add(sid);
+                    // 注入 BetterGI 原生 ys-input-inject.js 与串行分发队列（仅任务池需要，登录池按需延迟注入）
+                    _inputBridge = await CdpWebInputBridge.InstallAsync(cdp, _logger, ct).ConfigureAwait(false);
+                    foreach (var sid in _inputBridge.RegisteredScriptIds)
+                    {
+                        _registeredNewDocScriptIds.Add(sid);
+                    }
                 }
 
                 var isOnCloudPage = !string.IsNullOrEmpty(currentUrl)
@@ -233,7 +248,10 @@ public sealed class CdpBrowserSession : IAsyncDisposable
                     await cdp.SendAsync("Page.navigate", new { url = CloudGenshinUrl }, ct).ConfigureAwait(false);
                 }
 
-                StartStatusPollingLocked();
+                if (!IsLoginOnlyPool)
+                {
+                    StartStatusPollingLocked();
+                }
             }
             catch (OperationCanceledException)
             {
@@ -247,6 +265,35 @@ public sealed class CdpBrowserSession : IAsyncDisposable
                 _logger.LogError(ex, "连接或初始化云原神 CDP [{Pool}] ({CdpUrl}) 失败: {Detail}", PoolName, _activeCdpHttpUrl, detail);
                 throw new InvalidOperationException($"连接或初始化云原神浏览器 [{PoolName}] ({_activeCdpHttpUrl}) 失败: {detail}", ex);
             }
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+    }
+
+    public async Task EnsureInputBridgeAsync(CancellationToken ct = default)
+    {
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var cdp = _cdp;
+            if (cdp is null || !cdp.IsConnected)
+            {
+                return;
+            }
+            if (_inputBridge is not null)
+            {
+                await _inputBridge.EnsureInjectedAsync(ct).ConfigureAwait(false);
+                return;
+            }
+
+            _inputBridge = await CdpWebInputBridge.InstallAsync(cdp, _logger, ct).ConfigureAwait(false);
+            foreach (var sid in _inputBridge.RegisteredScriptIds)
+            {
+                _registeredNewDocScriptIds.Add(sid);
+            }
+            StartStatusPollingLocked();
         }
         finally
         {
