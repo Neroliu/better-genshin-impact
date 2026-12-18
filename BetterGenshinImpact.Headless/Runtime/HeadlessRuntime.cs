@@ -53,6 +53,8 @@ public sealed class HeadlessRunRecord
     public string? Error { get; set; }
     public string? ErrorCode { get; set; }
     public int? ExitCode { get; set; }
+    public string LastResult { get; set; } = string.Empty;
+    public CloudQuotaInfo? CloudQuota { get; set; }
 }
 
 /// <summary>
@@ -118,6 +120,19 @@ public sealed class HeadlessRuntime
         _taskStopService = taskStopService;
         _notificationService = notificationService;
         _logger = logger;
+        LoginService.QuotaObserved += OnTaskQuotaObserved;
+    }
+
+    private void OnTaskQuotaObserved(CloudQuotaInfo quota)
+    {
+        if (!quota.Checked) return;
+        lock (_runLock)
+        {
+            if (_activeRun is not null)
+            {
+                _activeRun.CloudQuota = quota;
+            }
+        }
     }
 
     public string DataDir { get; }
@@ -291,6 +306,26 @@ public sealed class HeadlessRuntime
             await BrowserSession.EnsureStartedAsync(DataDir, record.AccountTag, navigateIfNeeded: true, ct)
                 .ConfigureAwait(false);
 
+            // 1.5 大厅配额预检：若已渲染并确认无畅玩卡且可用时长为 0，立即终止避免挂起
+            if (!BrowserSession.IsGameReady)
+            {
+                var initStatus = await LoginService.GetStatusAsync(ct).ConfigureAwait(false);
+                if (initStatus.GetValueOrDefault("cloud_quota") is CloudQuotaInfo initQuota && initQuota.Checked)
+                {
+                    lock (_runLock)
+                    {
+                        record.CloudQuota = initQuota;
+                    }
+                    if (initQuota.Exhausted)
+                    {
+                        throw new HeadlessTaskFailureException(
+                            CloudQuotaInfo.NoPlaytimeErrorCode,
+                            CloudQuotaInfo.NoPlaytimeErrorMessage,
+                            exitCode: CloudQuotaInfo.NoPlaytimeExitCode);
+                    }
+                }
+            }
+
             // 2. 若指定了 Pulonia 任务计划，走 Pulonia 协调器
             if (!string.IsNullOrWhiteSpace(record.PlanId))
             {
@@ -341,6 +376,14 @@ public sealed class HeadlessRuntime
                     if (result.Outcome is SoloTaskRunOutcome.Faulted or SoloTaskRunOutcome.Rejected)
                     {
                         var errMsg = result.ErrorMessage ?? $"任务 {taskId} 执行失败 ({result.Outcome})";
+                        if (errMsg.Contains(CloudQuotaInfo.NoPlaytimeErrorCode, StringComparison.OrdinalIgnoreCase)
+                            || errMsg.Contains(CloudQuotaInfo.NoPlaytimeErrorMessage, StringComparison.Ordinal))
+                        {
+                            throw new HeadlessTaskFailureException(
+                                CloudQuotaInfo.NoPlaytimeErrorCode,
+                                CloudQuotaInfo.NoPlaytimeErrorMessage,
+                                exitCode: CloudQuotaInfo.NoPlaytimeExitCode);
+                        }
                         if (errMsg.Contains("LOGIN_REQUIRED", StringComparison.OrdinalIgnoreCase))
                         {
                             throw new HeadlessTaskFailureException("LOGIN_REQUIRED", errMsg, exitCode: 21);
@@ -366,6 +409,7 @@ public sealed class HeadlessRuntime
             }
 
             record.Status = "succeeded";
+            record.LastResult = "completed";
             record.ExitCode = 0;
             record.FinishedAt = DateTimeOffset.UtcNow.ToString("O");
             _logger.LogInformation("BetterGI 无头任务执行成功: run_id={RunId}", record.RunId);
@@ -373,6 +417,7 @@ public sealed class HeadlessRuntime
         catch (OperationCanceledException)
         {
             record.Status = "cancelled";
+            record.LastResult = "stopped";
             record.Error = "任务已停止";
             record.ErrorCode = "CANCELLED";
             record.ExitCode = 130;
@@ -381,17 +426,34 @@ public sealed class HeadlessRuntime
         }
         catch (HeadlessTaskFailureException hex)
         {
+            var isNoPlaytime = string.Equals(hex.ErrorCode, CloudQuotaInfo.NoPlaytimeErrorCode, StringComparison.OrdinalIgnoreCase);
             record.Status = "failed";
-            record.Error = hex.Message;
+            record.LastResult = isNoPlaytime
+                ? "no_playtime"
+                : (string.Equals(hex.ErrorCode, "LOGIN_REQUIRED", StringComparison.OrdinalIgnoreCase) ? "login_required" : "failed");
+            record.Error = isNoPlaytime ? CloudQuotaInfo.NoPlaytimeErrorMessage : hex.Message;
             record.ErrorCode = hex.ErrorCode;
             record.ExitCode = hex.ExitCode;
+            if (isNoPlaytime)
+            {
+                lock (_runLock)
+                {
+                    if (record.CloudQuota is null || !record.CloudQuota.Exhausted)
+                    {
+                        record.CloudQuota = LoginService.LastCloudQuota is { Exhausted: true } lq
+                            ? lq
+                            : CloudQuotaInfo.CreateExhausted(CloudQuotaInfo.NoPlaytimeErrorMessage);
+                    }
+                }
+            }
             record.FinishedAt = DateTimeOffset.UtcNow.ToString("O");
             _logger.LogWarning("BetterGI 无头任务执行失败: run_id={RunId}, code={Code}, exit={Exit}, error={Error}",
-                record.RunId, hex.ErrorCode, hex.ExitCode, hex.Message);
+                record.RunId, hex.ErrorCode, hex.ExitCode, record.Error);
         }
         catch (Exception ex)
         {
             record.Status = "failed";
+            record.LastResult = "failed";
             record.Error = ex.GetBaseException().Message;
             record.ErrorCode = "TASK_FAILED";
             record.ExitCode = 1;
@@ -403,7 +465,7 @@ public sealed class HeadlessRuntime
             try { InputHub.ReleaseAll(); } catch { }
             try { await _gameRuntimeService.StopAsync().ConfigureAwait(false); } catch { }
 
-            if (exitBrowserAfter)
+            if (exitBrowserAfter || string.Equals(record.LastResult, "no_playtime", StringComparison.OrdinalIgnoreCase))
             {
                 try
                 {
@@ -470,9 +532,11 @@ public sealed class HeadlessRuntime
                 ["started_at"] = last?.StartedAt,
                 ["finished_at"] = cur is null ? last?.FinishedAt : null,
                 ["last_task"] = _lastRun?.Tasks.FirstOrDefault() ?? _lastRun?.PlanId ?? string.Empty,
+                ["last_result"] = cur is null ? (_lastRun?.LastResult ?? string.Empty) : string.Empty,
                 ["last_error"] = cur is null ? _lastRun?.Error : null,
                 ["last_error_code"] = cur is null ? _lastRun?.ErrorCode : null,
-                ["last_exit_code"] = cur is null ? _lastRun?.ExitCode : null
+                ["last_exit_code"] = cur is null ? _lastRun?.ExitCode : null,
+                ["cloud_quota"] = cur is not null ? (cur.CloudQuota ?? LoginService.LastCloudQuota) : _lastRun?.CloudQuota
             };
         }
     }

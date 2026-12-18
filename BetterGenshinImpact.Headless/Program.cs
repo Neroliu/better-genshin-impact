@@ -427,6 +427,49 @@ static void RunSelfTest(IServiceProvider sp)
         Environment.SetEnvironmentVariable("BGI_CDP_URL", origBgiTask);
     }
 
+    // 5. Unified CloudQuotaInfo parser + zero-false-positive + snake_case JSON self-check
+    var qPass = CloudQuotaInfo.ParseFromText("畅玩卡 剩余18天\n免费时长 120分钟\n米云币 5分钟");
+    if (!qPass.Supported || !qPass.Checked || qPass.HasPass != true || qPass.PassDaysLeft != 18
+        || qPass.RemainingMinutes != 125 || qPass.FreeMinutes != 120 || qPass.PaidMinutes != 5
+        || qPass.RemainingText != "2小时5分钟" || qPass.CanPlay != true || qPass.Exhausted)
+        throw new InvalidOperationException("CloudQuotaInfo active pass self-test failed");
+
+    var qPassZero = CloudQuotaInfo.ParseFromText("畅玩卡 剩余3天\n免费时长 0分钟\n米云币 0分钟");
+    if (qPassZero.HasPass != true || qPassZero.Exhausted || qPassZero.CanPlay != true)
+        throw new InvalidOperationException("CloudQuotaInfo pass with 0/0 must not be exhausted");
+
+    var qZero = CloudQuotaInfo.ParseFromText("畅玩卡 未开通\n免费时长 0分钟\n米云币 0分钟");
+    if (!qZero.Checked || qZero.HasPass != false || qZero.RemainingMinutes != 0 || !qZero.Exhausted || qZero.CanPlay != false)
+        throw new InvalidOperationException("CloudQuotaInfo zero playtime self-test failed");
+
+    var qEmpty = CloudQuotaInfo.ParseFromText(string.Empty);
+    if (qEmpty.Checked || qEmpty.Exhausted || qEmpty.HasPass is not null)
+        throw new InvalidOperationException("CloudQuotaInfo empty text must stay unchecked & non-exhausted");
+
+    var qPartial = CloudQuotaInfo.ParseFromText("畅玩卡 未开通\n免费时长 0分钟");
+    if (qPartial.Exhausted || qPartial.RemainingMinutes is not null)
+        throw new InvalidOperationException("CloudQuotaInfo partial text must not falsely set exhausted");
+
+    var qDlg = CloudQuotaInfo.ParseFromText(string.Empty, dialogText: "温馨提示：米云币时长不足，无法消耗免费时长");
+    if (!qDlg.Checked || !qDlg.Exhausted || qDlg.CanPlay != false)
+        throw new InvalidOperationException("CloudQuotaInfo explicit zero-duration dialog self-test failed");
+
+    var serialized = JsonSerializer.Serialize(qPass, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+    foreach (var expectedKey in new[]
+    {
+        "\"supported\"", "\"checked\"", "\"has_pass\"", "\"pass_name\"", "\"pass_days_left\"",
+        "\"pass_expire_text\"", "\"remaining_minutes\"", "\"free_minutes\"", "\"paid_minutes\"",
+        "\"remaining_text\"", "\"can_play\"", "\"exhausted\"", "\"raw_summary\""
+    })
+    {
+        if (!serialized.Contains(expectedKey, StringComparison.Ordinal))
+            throw new InvalidOperationException($"CloudQuotaInfo JSON missing expected snake_case key {expectedKey}: {serialized}");
+    }
+
+    var taskStatus = runtime.GetTaskStatus();
+    if (!taskStatus.ContainsKey("cloud_quota") || !taskStatus.ContainsKey("last_result"))
+        throw new InvalidOperationException("HeadlessRuntime.GetTaskStatus missing cloud_quota or last_result");
+
     Console.WriteLine($"SELF-TEST OK: OpenCV={OpenCvSharp.Cv2.GetVersionString()}, ONNX={sessionFactory.Runtime.Engine}, OCR={ocrFactory.ActiveModelName}, LogsPath={Global.LogsPath}");
 }
 

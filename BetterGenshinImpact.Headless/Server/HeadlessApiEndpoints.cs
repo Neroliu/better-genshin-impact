@@ -522,6 +522,10 @@ public static class HeadlessApiEndpoints
                 var purpose = NormalizeBrowserPurpose(body["purpose"]?.GetValue<string>(), defaultPurpose: "task");
                 var svc = purpose == "login" ? runtime.DedicatedLoginService : runtime.LoginService;
                 var st = await svc.EnterGameAsync(runtime.DataDir, accountTag, timeout, ct).ConfigureAwait(false);
+                if (st.GetValueOrDefault("exhausted") is true)
+                {
+                    return Results.Json(ApiEnvelope.Fail(CloudQuotaInfo.NoPlaytimeErrorMessage, st), statusCode: 400);
+                }
                 return Results.Json(ApiEnvelope.Ok(st, "已尝试进入云原神"));
             }
             catch (Exception ex)

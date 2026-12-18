@@ -57,6 +57,22 @@ public sealed class CdpRuntimeProvider : IGameRuntimeProvider
             var state = st.GetValueOrDefault("state")?.ToString() ?? "unknown";
             var loggedIn = st.GetValueOrDefault("logged_in") is true;
             var timedOut = st.GetValueOrDefault("timeout") is true;
+            var exhausted = st.GetValueOrDefault("exhausted") is true
+                            || (st.GetValueOrDefault("cloud_quota") is CloudQuotaInfo q && q.Exhausted);
+            if (exhausted)
+            {
+                _logger.LogWarning("云原神无畅玩卡且可用游戏时长为 0，立即终止进入游戏 (state={State})", state);
+                try
+                {
+                    await _session.StopAsync(closeOwnedBrowser: !_session.IsSharedCdpMode, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch { }
+                throw new HeadlessTaskFailureException(
+                    CloudQuotaInfo.NoPlaytimeErrorCode,
+                    $"{CloudQuotaInfo.NoPlaytimeErrorCode}: {CloudQuotaInfo.NoPlaytimeErrorMessage}",
+                    exitCode: CloudQuotaInfo.NoPlaytimeExitCode);
+            }
             if (!_session.IsGameReady)
             {
                 if (state == "login" || !loggedIn)

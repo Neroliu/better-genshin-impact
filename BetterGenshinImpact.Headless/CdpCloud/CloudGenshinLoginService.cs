@@ -23,6 +23,11 @@ public sealed class CloudGenshinLoginService
     private DateTimeOffset? _lastQrCapturedAt;
     private byte[]? _lastCaptchaPng;
     private string _cachedAccountTag = string.Empty;
+    private CloudQuotaInfo? _lastCloudQuota;
+
+    public CloudQuotaInfo? LastCloudQuota => _lastCloudQuota;
+
+    public event Action<CloudQuotaInfo>? QuotaObserved;
 
     private const string InspectStateJs = """
         (() => {
@@ -35,6 +40,19 @@ public sealed class CloudGenshinLoginService
           };
           const hasVisible = sel => {
             try { return Array.from(document.querySelectorAll(sel)).some(visible); } catch (_) { return false; }
+          };
+          const firstVisibleText = sels => {
+            for (const sel of sels) {
+              try {
+                for (const el of document.querySelectorAll(sel)) {
+                  if (visible(el)) {
+                    const t = (el.innerText || el.textContent || '').trim();
+                    if (t) return t;
+                  }
+                }
+              } catch (_) {}
+            }
+            return '';
           };
           const findText = keywords => {
             const nodes = document.querySelectorAll('div, span, p, button, h1, h2, h3');
@@ -77,7 +95,32 @@ public sealed class CloudGenshinLoginService
           else if (loggedIn) state = 'lobby';
           else if (enterBtnText) state = 'lobby';
 
-          const walletText = document.body ? (document.body.innerText || '').slice(0, 1200) : '';
+          const walletEl = document.querySelector('.wel-card__content--wallet, .wallet-card, [class*="wallet"]');
+          const walletRendered = Boolean(walletEl && visible(walletEl) && (walletEl.innerText || walletEl.textContent || '').trim());
+          const walletText = walletRendered
+            ? (walletEl.innerText || walletEl.textContent || '').trim().slice(0, 1200)
+            : firstVisibleText(['.welcome-wrapper', '.wel-card__content']).slice(0, 1200);
+          const freeRaw = firstVisibleText(['.wel-card__content--wallet .wallet-item.ft', '.wallet-item.ft']);
+          const paidRaw = firstVisibleText(['.wel-card__content--wallet .wallet-item.coin', '.wallet-item.coin']);
+          const passRaw = firstVisibleText([
+            '.wel-card__content--wallet .wallet-item.card',
+            '.wel-card__content--wallet .wallet-item.pass',
+            '.wel-card__content--wallet .wallet-item.vip',
+            '.wel-card__content--wallet [class*="pass"]',
+            '[class*="changwan"]'
+          ]);
+          const dialogTexts = [];
+          for (const sel of ["[aria-labelledby='温馨提示']", "[role='dialog']", ".el-dialog", ".mhy-dialog", ".el-message-box", "[class*='modal']", "[class*='dialog']"]) {
+            try {
+              for (const el of document.querySelectorAll(sel)) {
+                if (visible(el)) {
+                  const t = (el.innerText || el.textContent || '').trim();
+                  if (t && !dialogTexts.includes(t)) dialogTexts.push(t.slice(0, 600));
+                }
+              }
+            } catch (_) {}
+          }
+          const walletSnippet = document.body ? (document.body.innerText || '').slice(0, 2000) : '';
           return {
             url,
             state,
@@ -88,7 +131,13 @@ public sealed class CloudGenshinLoginService
             rtc_state: sdk?.rtcDataChannelState ?? null,
             game_data_started: sdk?.gameDataStarted ?? null,
             sdk_error: sdk?.error ?? null,
-            wallet_snippet: walletText
+            wallet_snippet: walletSnippet,
+            wallet_text: walletText,
+            wallet_rendered: walletRendered,
+            free_raw: freeRaw,
+            paid_raw: paidRaw,
+            pass_raw: passRaw,
+            dialog_text: dialogTexts.join('\n')
           };
         })()
         """;
@@ -106,6 +155,7 @@ public sealed class CloudGenshinLoginService
         _lastQrCapturedAt = null;
         _lastCaptchaPng = null;
         _cachedAccountTag = string.Empty;
+        _lastCloudQuota = null;
     }
 
     private void ClearCacheIfAccountChanged(string accountTag)
@@ -132,6 +182,7 @@ public sealed class CloudGenshinLoginService
                 ["state"] = "not_started",
                 ["logged_in"] = false,
                 ["game_ready"] = false,
+                ["cloud_quota"] = CloudQuotaInfo.Empty(),
                 ["pool"] = _session.PoolName,
                 ["account_tag"] = _session.ActiveAccountTag,
                 ["browser_mode"] = _session.IsSharedCdpMode ? "cdp" : "standalone",
@@ -148,7 +199,57 @@ public sealed class CloudGenshinLoginService
             var state = obj?["state"]?.GetValue<string>() ?? "loading";
             var loggedIn = obj?["logged_in"]?.GetValue<bool>() ?? false;
             var walletSnippet = obj?["wallet_snippet"]?.GetValue<string>() ?? string.Empty;
-            var (freeMin, paidMin) = ParsePlaytimeMinutes(walletSnippet);
+            var walletText = obj?["wallet_text"]?.GetValue<string>() ?? string.Empty;
+            var walletRendered = obj?["wallet_rendered"]?.GetValue<bool>() ?? false;
+            var freeRaw = obj?["free_raw"]?.GetValue<string>() ?? string.Empty;
+            var paidRaw = obj?["paid_raw"]?.GetValue<string>() ?? string.Empty;
+            var passRaw = obj?["pass_raw"]?.GetValue<string>() ?? string.Empty;
+            var dialogText = obj?["dialog_text"]?.GetValue<string>() ?? string.Empty;
+
+            CloudQuotaInfo cloudQuota;
+            if (!loggedIn || state == "login")
+            {
+                _lastCloudQuota = null;
+                cloudQuota = CloudQuotaInfo.Empty();
+            }
+            else if (state is "signed_in_lobby" or "lobby" or "select_queue")
+            {
+                var probed = CloudQuotaInfo.ParseFromText(
+                    walletSnippet,
+                    freeRaw: freeRaw,
+                    paidRaw: paidRaw,
+                    passRaw: passRaw,
+                    walletText: walletText,
+                    dialogText: dialogText,
+                    walletRendered: walletRendered);
+                if (probed.Checked)
+                {
+                    _lastCloudQuota = probed;
+                    cloudQuota = probed;
+                    QuotaObserved?.Invoke(probed);
+                }
+                else
+                {
+                    cloudQuota = _lastCloudQuota ?? CloudQuotaInfo.Empty();
+                }
+            }
+            else
+            {
+                // 已进入排队/加载/游戏画面时，优先检测是否出现明确时长不足弹窗，否则保留大厅探测结果
+                var dlgQuota = string.IsNullOrWhiteSpace(dialogText)
+                    ? CloudQuotaInfo.Empty()
+                    : CloudQuotaInfo.ParseFromText(string.Empty, dialogText: dialogText);
+                if (dlgQuota.Exhausted)
+                {
+                    _lastCloudQuota = dlgQuota;
+                    cloudQuota = dlgQuota;
+                    QuotaObserved?.Invoke(dlgQuota);
+                }
+                else
+                {
+                    cloudQuota = _lastCloudQuota ?? CloudQuotaInfo.Empty();
+                }
+            }
 
             return new Dictionary<string, object?>
             {
@@ -162,8 +263,9 @@ public sealed class CloudGenshinLoginService
                 ["game_data_started"] = obj?["game_data_started"]?.GetValue<bool>(),
                 ["sdk_error"] = obj?["sdk_error"]?.GetValue<string>(),
                 ["aid"] = obj?["aid"]?.GetValue<string>() ?? string.Empty,
-                ["free_minutes"] = freeMin,
-                ["paid_minutes"] = paidMin,
+                ["free_minutes"] = cloudQuota.FreeMinutes,
+                ["paid_minutes"] = cloudQuota.PaidMinutes,
+                ["cloud_quota"] = cloudQuota,
                 ["pool"] = _session.PoolName,
                 ["account_tag"] = _session.ActiveAccountTag,
                 ["browser_mode"] = _session.IsSharedCdpMode ? "cdp" : "standalone",
@@ -182,6 +284,7 @@ public sealed class CloudGenshinLoginService
                 ["state"] = "unknown",
                 ["logged_in"] = false,
                 ["game_ready"] = _session.IsGameReady,
+                ["cloud_quota"] = _lastCloudQuota ?? CloudQuotaInfo.Empty(),
                 ["error"] = ex.Message,
                 ["account_tag"] = _session.ActiveAccountTag
             };
@@ -322,6 +425,16 @@ public sealed class CloudGenshinLoginService
             await _session.RefreshSdkStatusAsync(ct).ConfigureAwait(false);
             var st = await GetStatusAsync(ct).ConfigureAwait(false);
             var state = st["state"]?.ToString() ?? string.Empty;
+
+            if (st.GetValueOrDefault("cloud_quota") is CloudQuotaInfo quota && quota.Exhausted)
+            {
+                _logger.LogWarning("云原神检测到无畅玩卡且可用时长为 0，提前终止进入游戏: {Summary}", quota.RawSummary);
+                st["clicked"] = lastClicked;
+                st["exhausted"] = true;
+                st["last_result"] = "no_playtime";
+                st["message"] = CloudQuotaInfo.NoPlaytimeErrorMessage;
+                return st;
+            }
 
             if (st["game_ready"] is true || state == "game_running")
             {
@@ -464,16 +577,5 @@ public sealed class CloudGenshinLoginService
         {
             return string.Empty;
         }
-    }
-
-    private static (int? FreeMinutes, int? PaidMinutes) ParsePlaytimeMinutes(string text)
-    {
-        if (string.IsNullOrWhiteSpace(text)) return (null, null);
-        int? free = null, paid = null;
-        var mFree = Regex.Match(text, @"免费时长[^\d]{0,12}(\d[\d,]*)\s*分钟");
-        if (mFree.Success && int.TryParse(mFree.Groups[1].Value.Replace(",", ""), out var f)) free = f;
-        var mPaid = Regex.Match(text, @"米云币[^\d]{0,12}(\d[\d,]*)\s*分钟");
-        if (mPaid.Success && int.TryParse(mPaid.Groups[1].Value.Replace(",", ""), out var p)) paid = p;
-        return (free, paid);
     }
 }
