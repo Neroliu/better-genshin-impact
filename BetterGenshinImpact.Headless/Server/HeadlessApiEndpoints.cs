@@ -133,14 +133,23 @@ public static class HeadlessApiEndpoints
         })));
 
         app.MapGet("/api/tasks/{taskId}/config", (string taskId) =>
-            Results.Json(ApiEnvelope.Ok(runtime.GetTaskConfig(taskId))));
+        {
+            try
+            {
+                return Results.Json(ApiEnvelope.Ok(runtime.GetTaskConfig(Uri.UnescapeDataString(taskId))));
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.Json(ApiEnvelope.Fail(ex.Message), statusCode: 400);
+            }
+        });
 
         app.MapPut("/api/tasks/{taskId}/config", async (string taskId, HttpRequest req) =>
         {
             try
             {
                 var body = await ReadJsonObjectAsync(req).ConfigureAwait(false);
-                var updated = runtime.UpdateTaskConfig(taskId, body);
+                var updated = runtime.UpdateTaskConfig(Uri.UnescapeDataString(taskId), body);
                 return Results.Json(ApiEnvelope.Ok(updated, "任务配置已更新"));
             }
             catch (Exception ex)
@@ -150,7 +159,16 @@ public static class HeadlessApiEndpoints
         });
 
         app.MapPost("/api/tasks/{taskId}/config/reset", (string taskId) =>
-            Results.Json(ApiEnvelope.Ok(runtime.GetTaskConfig(taskId), "已返回当前任务配置")));
+        {
+            try
+            {
+                return Results.Json(ApiEnvelope.Ok(runtime.GetTaskConfig(Uri.UnescapeDataString(taskId)), "已返回当前任务配置"));
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.Json(ApiEnvelope.Fail(ex.Message), statusCode: 400);
+            }
+        });
 
         app.MapPost("/api/task/run", async (HttpRequest req) =>
         {

@@ -533,6 +533,122 @@ static void RunSelfTest(IServiceProvider sp)
         || tracker.Evaluate("login", loggedIn: false, elapsedSinceNavMs: 6_500) != EnterGameHydrationAction.AbortLoginRequired)
         throw new InvalidOperationException("Post-reload confirmed login state must abort with LOGIN_REQUIRED");
 
+    // 7. Task catalog + Chinese structured fields schema + zero [object Object] + round-trip self-checks
+    static bool ContainsCjk(string? s)
+        => !string.IsNullOrWhiteSpace(s) && s.Any(ch => ch is >= '\u4e00' and <= '\u9fff');
+
+    var taskCatalog = runtime.ListTasks() as System.Collections.Generic.Dictionary<string, object?>
+                      ?? throw new InvalidOperationException("ListTasks did not return dictionary");
+    var listedTasks = taskCatalog["tasks"] as System.Collections.Generic.List<System.Collections.Generic.Dictionary<string, object?>>
+                      ?? throw new InvalidOperationException("ListTasks missing tasks list");
+    foreach (var requiredId in new[] { "one_dragon", "claim_daily_rewards" })
+    {
+        var item = listedTasks.FirstOrDefault(t => string.Equals(t["id"]?.ToString(), requiredId, StringComparison.Ordinal))
+                   ?? throw new InvalidOperationException($"ListTasks missing {requiredId}");
+        if (!ContainsCjk(item["name"]?.ToString()) || !ContainsCjk(item["description"]?.ToString()))
+            throw new InvalidOperationException($"ListTasks entry {requiredId} missing Chinese name/description");
+    }
+
+    var auditedTaskIds = new[]
+    {
+        "one_dragon", "one_dragon:默认配置", "claim_daily_rewards", "craft_condensed_resin", "serenitea_pot_rewards",
+        "auto_domain", "auto_fight", "auto_boss", "auto_ley_line_outcrop", "auto_stygian_onslaught",
+        "auto_wood", "auto_fishing", "auto_artifact_salvage", "auto_genius_invokation", "auto_cook"
+    };
+    foreach (var tid in auditedTaskIds)
+    {
+        var taskCfg = runtime.GetTaskConfig(tid);
+        if (!ContainsCjk(taskCfg["name"]?.GetValue<string>()))
+            throw new InvalidOperationException($"GetTaskConfig({tid}) missing Chinese task name");
+        if (taskCfg["config"] is not System.Text.Json.Nodes.JsonObject cfgMap)
+            throw new InvalidOperationException($"GetTaskConfig({tid}) missing config object");
+        if (taskCfg["fields"] is not System.Text.Json.Nodes.JsonArray fieldsArr || fieldsArr.Count == 0)
+            throw new InvalidOperationException($"GetTaskConfig({tid}) returned empty fields array");
+
+        foreach (var node in fieldsArr)
+        {
+            var fObj = node as System.Text.Json.Nodes.JsonObject
+                       ?? throw new InvalidOperationException($"GetTaskConfig({tid}) has non-object field");
+            var fKey = fObj["key"]?.GetValue<string>() ?? string.Empty;
+            var fLabel = fObj["label"]?.GetValue<string>() ?? string.Empty;
+            var fKind = fObj["kind"]?.GetValue<string>() ?? string.Empty;
+            var fType = fObj["type"]?.GetValue<string>() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(fKey) || !ContainsCjk(fLabel))
+                throw new InvalidOperationException($"GetTaskConfig({tid}) field '{fKey}' missing Chinese label: '{fLabel}'");
+            if (string.IsNullOrWhiteSpace(fKind) || fKind != fType)
+                throw new InvalidOperationException($"GetTaskConfig({tid}) field '{fKey}' invalid kind/type: '{fKind}'/'{fType}'");
+            if (!cfgMap.ContainsKey(fKey))
+                throw new InvalidOperationException($"GetTaskConfig({tid}) config missing field key '{fKey}'");
+
+            if (fObj["options"] is System.Text.Json.Nodes.JsonArray optsArr)
+            {
+                var optLabels = fObj["option_labels"] as System.Text.Json.Nodes.JsonObject
+                                ?? throw new InvalidOperationException($"GetTaskConfig({tid}) field '{fKey}' missing option_labels");
+                foreach (var opt in optsArr)
+                {
+                    if (opt is not System.Text.Json.Nodes.JsonValue optVal)
+                        throw new InvalidOperationException($"GetTaskConfig({tid}) field '{fKey}' has non-primitive option (would render [object Object])");
+                    var optKey = optVal.TryGetValue<string>(out var os) ? os : optVal.ToJsonString();
+                    if (!optLabels.TryGetPropertyValue(optKey, out var lblNode) || !ContainsCjk(lblNode?.GetValue<string>()))
+                        throw new InvalidOperationException($"GetTaskConfig({tid}) field '{fKey}' option '{optKey}' missing Chinese option_label");
+                }
+            }
+
+            if (fKey is "targetItems" or "defaultCharacterCardRects" && fKind != "json")
+                throw new InvalidOperationException($"GetTaskConfig({tid}) object-array field '{fKey}' must use kind='json', got '{fKind}'");
+            if (fObj["value"] is System.Text.Json.Nodes.JsonArray valArr
+                && valArr.Any(el => el is System.Text.Json.Nodes.JsonObject or System.Text.Json.Nodes.JsonArray)
+                && fKind != "json")
+                throw new InvalidOperationException($"GetTaskConfig({tid}) nested object array '{fKey}' must use kind='json'");
+        }
+    }
+
+    // Round-trip: claim_daily_rewards
+    var origDaily = runtime.GetTaskConfig("claim_daily_rewards")["config"]!.AsObject().DeepClone().AsObject();
+    try
+    {
+        var updatedDaily = runtime.UpdateTaskConfig("claim_daily_rewards", new System.Text.Json.Nodes.JsonObject
+        {
+            ["country"] = "枫丹",
+            ["party_name"] = "好感测试队"
+        });
+        if (updatedDaily["config"]?["country"]?.GetValue<string>() != "枫丹"
+            || updatedDaily["config"]?["party_name"]?.GetValue<string>() != "好感测试队")
+            throw new InvalidOperationException("claim_daily_rewards UpdateTaskConfig round-trip failed");
+    }
+    finally
+    {
+        runtime.UpdateTaskConfig("claim_daily_rewards", origDaily);
+    }
+
+    // Round-trip: one_dragon:<name> (isolated temp config file cleaned up afterward)
+    var tmpOdName = "__selftest_od_tmp";
+    var tmpOdPath = OneDragonFlowConfigStore.GetFilePath(tmpOdName);
+    try
+    {
+        var updatedOd = runtime.UpdateTaskConfig($"one_dragon:{tmpOdName}", new System.Text.Json.Nodes.JsonObject
+        {
+            ["CraftingBenchCountry"] = "蒙德",
+            ["EnabledTasks"] = new System.Text.Json.Nodes.JsonArray("领取邮件", "领取每日奖励"),
+            ["SecretTreasureObjects"] = new System.Text.Json.Nodes.JsonArray("须臾树脂", "星期一")
+        });
+        var odCfgObj = updatedOd["config"]!.AsObject();
+        if (odCfgObj["CraftingBenchCountry"]?.GetValue<string>() != "蒙德")
+            throw new InvalidOperationException("one_dragon CraftingBenchCountry round-trip failed");
+        var stOut = odCfgObj["SecretTreasureObjects"]!.AsArray().Select(n => n!.GetValue<string>()).ToArray();
+        if (stOut.Length != 2 || stOut[0] != "星期一" || stOut[1] != "须臾树脂")
+            throw new InvalidOperationException($"one_dragon SecretTreasureObjects schedule ordering failed: {string.Join(",", stOut)}");
+        var loadedFlow = OneDragonFlowConfigStore.Load(tmpOdName)
+                         ?? throw new InvalidOperationException("OneDragonFlowConfigStore.Load failed on saved temp config");
+        var (_, enabledAfter) = HeadlessTaskConfigSchema.ExtractOneDragonTasks(loadedFlow);
+        if (enabledAfter.Count != 2 || !enabledAfter.Contains("领取邮件") || !enabledAfter.Contains("领取每日奖励"))
+            throw new InvalidOperationException($"one_dragon EnabledTasks round-trip mismatch: {string.Join(",", enabledAfter)}");
+    }
+    finally
+    {
+        try { if (File.Exists(tmpOdPath)) File.Delete(tmpOdPath); } catch { }
+    }
+
     Console.WriteLine($"SELF-TEST OK: OpenCV={OpenCvSharp.Cv2.GetVersionString()}, ONNX={sessionFactory.Runtime.Engine}, OCR={ocrFactory.ActiveModelName}, LogsPath={Global.LogsPath}");
 }
 

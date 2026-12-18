@@ -68,6 +68,39 @@ public sealed class HeadlessSettingsStore
         }
     }
 
+    public JsonObject GetTaskParams(string taskId)
+    {
+        lock (_lock)
+        {
+            if (_root["task_params"] is JsonObject allParams
+                && allParams[taskId] is JsonObject taskObj)
+            {
+                return taskObj.DeepClone() as JsonObject ?? new JsonObject();
+            }
+            return new JsonObject();
+        }
+    }
+
+    public JsonObject UpdateTaskParams(string taskId, JsonObject patch)
+    {
+        lock (_lock)
+        {
+            if (_root["task_params"] is not JsonObject allParams)
+            {
+                allParams = new JsonObject();
+                _root["task_params"] = allParams;
+            }
+            if (allParams[taskId] is not JsonObject taskObj)
+            {
+                taskObj = new JsonObject();
+                allParams[taskId] = taskObj;
+            }
+            MergeInto(taskObj, patch);
+            SaveLocked();
+            return taskObj.DeepClone() as JsonObject ?? new JsonObject();
+        }
+    }
+
     public (bool Enabled, int Hour, int Minute, string DefaultTask, string AccountTag) GetScheduleConfig()
     {
         lock (_lock)
@@ -163,6 +196,7 @@ public sealed class HeadlessSettingsStore
         ["notify"] = new JsonObject
         {
             ["enabled"] = false
-        }
+        },
+        ["task_params"] = new JsonObject()
     };
 }

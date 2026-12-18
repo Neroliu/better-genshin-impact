@@ -152,9 +152,10 @@ public sealed class HeadlessRuntime
             ["id"] = d.TaskId,
             ["name"] = d.DisplayName,
             ["group"] = d.Group,
-            ["description"] = d.Description,
+            ["description"] = HeadlessTaskConfigSchema.GetTaskDescription(d.TaskId, d.Description),
             ["order"] = d.Order,
-            ["kind"] = "solo_task"
+            ["kind"] = "solo_task",
+            ["config_count"] = HeadlessTaskConfigSchema.GetEstimatedFieldCount(d.TaskId, ResolveConfigSectionName(d.TaskId))
         }).ToList();
 
         var oneDragonConfigs = ListOneDragonConfigNames();
@@ -202,6 +203,12 @@ public sealed class HeadlessRuntime
     {
         var key = (nameOrId ?? string.Empty).Trim();
         if (string.IsNullOrEmpty(key)) return "one_dragon";
+
+        if (key.StartsWith("one_dragon:", StringComparison.OrdinalIgnoreCase))
+        {
+            var suffix = key["one_dragon:".Length..].Trim();
+            return string.IsNullOrEmpty(suffix) ? "one_dragon" : $"one_dragon:{suffix}";
+        }
 
         if (_soloRegistry.TryGet(key, out var exact)) return exact.TaskId;
 
@@ -256,6 +263,12 @@ public sealed class HeadlessRuntime
         {
             foreach (var tid in resolvedTasks)
             {
+                if (tid.StartsWith("one_dragon:", StringComparison.OrdinalIgnoreCase))
+                {
+                    var odName = tid["one_dragon:".Length..].Trim();
+                    _ = ResolveOneDragonConfigPath(odName);
+                    continue;
+                }
                 if (!_soloRegistry.TryGet(tid, out _))
                 {
                     throw new ArgumentException($"未注册的 BetterGI 任务: {tid}");
@@ -350,14 +363,47 @@ public sealed class HeadlessRuntime
                     ct.ThrowIfCancellationRequested();
                     record.CurrentTask = taskId;
 
-                    JObject? paramObj = taskParameters is not null ? (JObject)taskParameters.DeepClone() : null;
-                    if (taskId == "one_dragon" && !string.IsNullOrWhiteSpace(oneDragonConfig))
+                    var actualTaskId = taskId;
+                    string? effectiveOneDragonConfig = oneDragonConfig;
+                    if (taskId.StartsWith("one_dragon:", StringComparison.OrdinalIgnoreCase))
                     {
-                        paramObj ??= new JObject();
-                        paramObj["config_name"] = oneDragonConfig;
+                        actualTaskId = "one_dragon";
+                        effectiveOneDragonConfig = taskId["one_dragon:".Length..].Trim();
                     }
 
-                    var descriptor = _soloRegistry.Get(taskId);
+                    JObject? paramObj = null;
+                    if (HeadlessTaskConfigSchema.IsParamBackedTask(actualTaskId))
+                    {
+                        var savedParams = SettingsStore.GetTaskParams(actualTaskId);
+                        if (savedParams.Count > 0)
+                        {
+                            paramObj = JObject.Parse(savedParams.ToJsonString());
+                            if (actualTaskId == "craft_condensed_resin"
+                                && paramObj["craft_count"] is JValue ccVal
+                                && ccVal.Type == JTokenType.Integer
+                                && ccVal.Value<int>() <= 0)
+                            {
+                                paramObj.Remove("craft_count");
+                            }
+                        }
+                    }
+
+                    if (taskParameters is not null)
+                    {
+                        paramObj ??= new JObject();
+                        paramObj.Merge(taskParameters.DeepClone(), new JsonMergeSettings
+                        {
+                            MergeArrayHandling = MergeArrayHandling.Replace
+                        });
+                    }
+
+                    if (actualTaskId == "one_dragon" && !string.IsNullOrWhiteSpace(effectiveOneDragonConfig))
+                    {
+                        paramObj ??= new JObject();
+                        paramObj["config_name"] = effectiveOneDragonConfig;
+                    }
+
+                    var descriptor = _soloRegistry.Get(actualTaskId);
                     var param = paramObj is null
                         ? descriptor.CreateDefaultParam()
                         : descriptor.DeserializeParam(paramObj.ToString(Formatting.None));
@@ -653,35 +699,208 @@ public sealed class HeadlessRuntime
     public JsonObject GetTaskConfig(string taskId)
     {
         var resolved = ResolveTaskId(taskId);
+
+        // 1. 一条龙任务（one_dragon 或 one_dragon:<方案名>）
+        if (HeadlessTaskConfigSchema.IsOneDragonTask(resolved))
+        {
+            var (odName, flowConfig) = LoadOrDefaultOneDragonConfig(resolved);
+            var displayName = resolved.StartsWith("one_dragon:", StringComparison.OrdinalIgnoreCase)
+                ? $"一条龙 ({odName})"
+                : GetTaskDisplayName("one_dragon");
+            return HeadlessTaskConfigSchema.BuildOneDragonTaskConfigResponse(resolved, displayName, odName, flowConfig);
+        }
+
+        // 2. 参数驱动的日常独立任务（claim_daily_rewards / craft_condensed_resin / serenitea_pot_rewards）
+        if (HeadlessTaskConfigSchema.IsParamBackedTask(resolved))
+        {
+            var savedParams = SettingsStore.GetTaskParams(resolved);
+            return HeadlessTaskConfigSchema.BuildParamTaskConfigResponse(
+                resolved,
+                GetTaskDisplayName(resolved),
+                savedParams);
+        }
+
+        // 3. AllConfig 独立配置节任务
         var sectionName = ResolveConfigSectionName(resolved);
         var allNode = ReadConfig("config", maskSecrets: true) as JsonObject ?? new JsonObject();
         if (sectionName is not null && TryGetPropertyCaseInsensitive(allNode, sectionName, out _, out var sectionNode)
             && sectionNode is JsonObject sectionObj)
         {
-            return new JsonObject
-            {
-                ["task_id"] = resolved,
-                ["section"] = sectionName,
-                ["config"] = sectionObj.DeepClone()
-            };
+            return HeadlessTaskConfigSchema.BuildSectionTaskConfigResponse(
+                resolved,
+                GetTaskDisplayName(resolved),
+                sectionName,
+                sectionObj);
         }
 
         return new JsonObject
         {
             ["task_id"] = resolved,
+            ["name"] = GetTaskDisplayName(resolved),
             ["section"] = sectionName,
-            ["config"] = new JsonObject()
+            ["config"] = new JsonObject(),
+            ["fields"] = new JsonArray()
         };
     }
 
     public JsonObject UpdateTaskConfig(string taskId, JsonObject patch)
     {
         var resolved = ResolveTaskId(taskId);
+
+        // 1. 一条龙配置写入（完全兼容 BetterGI User/OneDragon/{name}.json）
+        if (HeadlessTaskConfigSchema.IsOneDragonTask(resolved))
+        {
+            var (odName, flowConfig) = LoadOrDefaultOneDragonConfig(resolved);
+            var incoming = patch.DeepClone() as JsonObject ?? new JsonObject();
+            List<string>? enabledTasksUpdate = null;
+
+            if (TryGetPropertyCaseInsensitive(incoming, "EnabledTasks", out var enabledKey, out var enabledNode))
+            {
+                enabledTasksUpdate = new List<string>();
+                if (enabledNode is JsonArray arr)
+                {
+                    foreach (var el in arr)
+                    {
+                        if (el is JsonValue jv && jv.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s))
+                        {
+                            enabledTasksUpdate.Add(s.Trim());
+                        }
+                    }
+                }
+                incoming.Remove(enabledKey);
+            }
+
+            if (TryGetPropertyCaseInsensitive(incoming, nameof(OneDragonFlowConfig.SecretTreasureObjects), out var stKey, out var stNode)
+                && stNode is JsonArray stArr)
+            {
+                var normalized = HeadlessTaskConfigSchema.NormalizeSecretTreasureObjects(
+                    stArr.Select(el => el is JsonValue jv && jv.TryGetValue<string>(out var s) ? s : string.Empty));
+                incoming[stKey] = new JsonArray(normalized.Select(s => (JsonNode)JsonValue.Create(s)!).ToArray());
+            }
+
+            // 合并其余 OneDragonFlowConfig 字段并反序列化校验
+            var currentNode = JsonNode.Parse(Newtonsoft.Json.JsonConvert.SerializeObject(flowConfig)) as JsonObject ?? new JsonObject();
+            MergeJsonObjectsCaseInsensitive(currentNode, incoming);
+            var updatedFlow = Newtonsoft.Json.JsonConvert.DeserializeObject<OneDragonFlowConfig>(currentNode.ToJsonString())
+                              ?? throw new InvalidOperationException("一条龙配置反序列化失败");
+            updatedFlow.Name = odName;
+            HeadlessTaskConfigSchema.EnsureOneDragonTasksPopulated(updatedFlow);
+
+            if (enabledTasksUpdate is not null)
+            {
+                HeadlessTaskConfigSchema.ApplyOneDragonEnabledTasks(updatedFlow, enabledTasksUpdate);
+            }
+
+            OneDragonFlowConfigStore.Write(updatedFlow);
+
+            // 若当前全局未选定一条龙配置，自动绑定为本次保存的方案，确保 OneDragonTask 执行生效
+            if (string.Equals(resolved, "one_dragon", StringComparison.OrdinalIgnoreCase)
+                && string.IsNullOrWhiteSpace(_configService.Get().SelectedOneDragonFlowConfigName))
+            {
+                _configService.Get().SelectedOneDragonFlowConfigName = odName;
+                _configService.Save();
+            }
+
+            return GetTaskConfig(resolved);
+        }
+
+        // 2. 参数驱动的日常任务配置持久化
+        if (HeadlessTaskConfigSchema.IsParamBackedTask(resolved))
+        {
+            var defaults = HeadlessTaskConfigSchema.BuildDefaultParamObject(resolved);
+            var normalizedPatch = new JsonObject();
+            foreach (var kv in patch)
+            {
+                if (kv.Value is null) continue;
+                var canonicalKey = defaults.Select(d => d.Key)
+                    .FirstOrDefault(k => string.Equals(k, kv.Key, StringComparison.OrdinalIgnoreCase)
+                                         || string.Equals(k, HeadlessTaskConfigSchema.ToSnakeCase(kv.Key), StringComparison.OrdinalIgnoreCase));
+                if (canonicalKey is null) continue;
+
+                if (resolved == "serenitea_pot_rewards"
+                    && canonicalKey == "secret_treasure_objects"
+                    && kv.Value is JsonArray stArr)
+                {
+                    var normalized = HeadlessTaskConfigSchema.NormalizeSecretTreasureObjects(
+                        stArr.Select(el => el is JsonValue jv && jv.TryGetValue<string>(out var s) ? s : string.Empty));
+                    normalizedPatch[canonicalKey] = new JsonArray(normalized.Select(s => (JsonNode)JsonValue.Create(s)!).ToArray());
+                }
+                else
+                {
+                    normalizedPatch[canonicalKey] = kv.Value.DeepClone();
+                }
+            }
+
+            SettingsStore.UpdateTaskParams(resolved, normalizedPatch);
+            return GetTaskConfig(resolved);
+        }
+
+        // 3. AllConfig 全局配置节写入
         var sectionName = ResolveConfigSectionName(resolved)
             ?? throw new ArgumentException($"任务 {resolved} 没有独立全局配置节，请直接编辑 config");
         var wrapped = new JsonObject { [sectionName] = patch.DeepClone() };
         WriteConfig("config", wrapped);
         return GetTaskConfig(resolved);
+    }
+
+    private string GetTaskDisplayName(string taskId)
+    {
+        if (_soloRegistry.TryGet(taskId, out var desc) && !string.IsNullOrWhiteSpace(desc.DisplayName))
+        {
+            return desc.DisplayName;
+        }
+        return taskId;
+    }
+
+    private (string ConfigName, OneDragonFlowConfig Config) LoadOrDefaultOneDragonConfig(string resolvedTaskId)
+    {
+        string configName;
+        if (resolvedTaskId.StartsWith("one_dragon:", StringComparison.OrdinalIgnoreCase))
+        {
+            configName = resolvedTaskId["one_dragon:".Length..].Trim();
+            _ = ResolveOneDragonConfigPath(configName);
+        }
+        else
+        {
+            var selected = _configService.Read().SelectedOneDragonFlowConfigName?.Trim();
+            var existingNames = ListOneDragonConfigNames();
+            if (!string.IsNullOrWhiteSpace(selected)
+                && existingNames.Contains(selected, StringComparer.OrdinalIgnoreCase))
+            {
+                configName = existingNames.First(n => string.Equals(n, selected, StringComparison.OrdinalIgnoreCase));
+            }
+            else if (existingNames.Count > 0)
+            {
+                configName = existingNames[0];
+            }
+            else if (!string.IsNullOrWhiteSpace(selected))
+            {
+                configName = selected;
+            }
+            else
+            {
+                configName = "默认配置";
+            }
+            _ = ResolveOneDragonConfigPath(configName);
+        }
+
+        OneDragonFlowConfig? loaded = null;
+        try
+        {
+            loaded = OneDragonFlowConfigStore.Load(configName);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "读取一条龙配置 {Name} 失败，回退默认配置", configName);
+        }
+
+        var cfg = loaded ?? HeadlessTaskConfigSchema.CreateDefaultOneDragonConfig(configName);
+        if (string.IsNullOrWhiteSpace(cfg.Name))
+        {
+            cfg.Name = configName;
+        }
+        HeadlessTaskConfigSchema.EnsureOneDragonTasksPopulated(cfg);
+        return (configName, cfg);
     }
 
     public async Task SendTestNotificationAsync(string message = "BetterGI Headless 测试通知")
