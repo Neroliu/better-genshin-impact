@@ -75,7 +75,7 @@ public sealed class CdpRuntimeProvider : IGameRuntimeProvider
             }
             if (!_session.IsGameReady)
             {
-                if (state == "login" || !loggedIn)
+                if (state == "login")
                 {
                     _logger.LogWarning("云原神处于未登录状态 (state={State})，无法启动自动化任务", state);
                     throw new HeadlessTaskFailureException(
@@ -84,7 +84,25 @@ public sealed class CdpRuntimeProvider : IGameRuntimeProvider
                         exitCode: 21);
                 }
 
-                if (timedOut || state is "in_queue" or "select_queue" or "game_loading" or "loading" or "disconnected")
+                if (state is "in_queue" or "select_queue" or "game_loading" or "loading" or "disconnected")
+                {
+                    _logger.LogWarning("等待云原神进入游戏超时 (state={State})", state);
+                    throw new HeadlessTaskFailureException(
+                        "QUEUE_TIMEOUT",
+                        $"QUEUE_TIMEOUT: 等待云原神进入游戏超时 (state={state})",
+                        exitCode: 124);
+                }
+
+                if (!loggedIn)
+                {
+                    _logger.LogWarning("云原神处于未登录状态 (state={State})，无法启动自动化任务", state);
+                    throw new HeadlessTaskFailureException(
+                        "LOGIN_REQUIRED",
+                        "LOGIN_REQUIRED: 云原神处于未登录状态，请先完成米游社扫码或短信登录",
+                        exitCode: 21);
+                }
+
+                if (timedOut)
                 {
                     _logger.LogWarning("等待云原神进入游戏超时 (state={State})", state);
                     throw new HeadlessTaskFailureException(

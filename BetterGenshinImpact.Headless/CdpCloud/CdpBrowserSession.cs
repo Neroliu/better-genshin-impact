@@ -24,6 +24,32 @@ public sealed class CdpBrowserSession : IAsyncDisposable
     public const int TargetWidth = 1920;
     public const int TargetHeight = 1080;
 
+    private static readonly string[] MihoyoCookieDomainSuffixes =
+    {
+        "mihoyo.com",
+        "miyoushe.com",
+        "hoyoverse.com",
+    };
+
+    private static readonly string[] MihoyoAuthCookieHints =
+    {
+        "cookie_token",
+        "account_id",
+        "account_mid",
+        "ltoken",
+        "ltuid",
+        "ltmid",
+        "stoken",
+        "login_ticket",
+        "e_hk4e_token",
+        "hyv_login_platform",
+        "cloud_game",
+        "cg_",
+    };
+
+    private const int SessionCookiePersistDays = 30;
+    private const long CookiePersistThrottleMs = 30_000;
+
     private readonly ILogger<CdpBrowserSession> _logger;
     private readonly Func<string?> _cdpUrlResolver;
     private readonly HttpClient _http = new(new HttpClientHandler { UseProxy = false })
@@ -45,6 +71,8 @@ public sealed class CdpBrowserSession : IAsyncDisposable
     private volatile WebSdkStatus _lastSdkStatus = new(null, null, "not started");
     private volatile bool _isGameReady;
     private int _consecutiveNotReady;
+    private long _lastNavigatedTickMs = long.MinValue;
+    private long _lastCookiePersistTickMs = long.MinValue;
     private CancellationTokenSource? _pollCts;
     private Task? _pollTask;
 
@@ -79,6 +107,17 @@ public sealed class CdpBrowserSession : IAsyncDisposable
     public CdpClient? Client => _cdp;
 
     public CdpWebInputBridge? InputBridge => _inputBridge;
+
+    public long LastNavigatedTickMs => Interlocked.Read(ref _lastNavigatedTickMs);
+
+    public long ElapsedSinceNavigationMs
+    {
+        get
+        {
+            var nav = Interlocked.Read(ref _lastNavigatedTickMs);
+            return nav == long.MinValue ? long.MaxValue : Math.Max(0, Environment.TickCount64 - nav);
+        }
+    }
 
     public static string? ResolveConfiguredCdpUrl()
     {
@@ -245,7 +284,13 @@ public sealed class CdpBrowserSession : IAsyncDisposable
                 if (navigateIfNeeded && !isOnCloudPage)
                 {
                     _logger.LogInformation("导航至云原神网页版: {Url}", CloudGenshinUrl);
+                    Interlocked.Exchange(ref _lastNavigatedTickMs, Environment.TickCount64);
                     await cdp.SendAsync("Page.navigate", new { url = CloudGenshinUrl }, ct).ConfigureAwait(false);
+                    await WaitForCloudDocumentReadyAsync(cdp, TimeSpan.FromSeconds(6), ct).ConfigureAwait(false);
+                }
+                else if (isOnCloudPage && Interlocked.Read(ref _lastNavigatedTickMs) == long.MinValue)
+                {
+                    Interlocked.Exchange(ref _lastNavigatedTickMs, Environment.TickCount64);
                 }
 
                 if (!IsLoginOnlyPool)
@@ -310,9 +355,11 @@ public sealed class CdpBrowserSession : IAsyncDisposable
             {
                 throw new InvalidOperationException("云原神浏览器尚未启动");
             }
+            Interlocked.Exchange(ref _lastNavigatedTickMs, Environment.TickCount64);
             await _cdp.SendAsync("Page.reload", new { ignoreCache = false }, ct).ConfigureAwait(false);
             _isGameReady = false;
             _consecutiveNotReady = 0;
+            await WaitForCloudDocumentReadyAsync(_cdp, TimeSpan.FromSeconds(6), ct).ConfigureAwait(false);
         }
         finally
         {
@@ -632,14 +679,26 @@ public sealed class CdpBrowserSession : IAsyncDisposable
 
         if (_cdp is not null)
         {
-            if (_cdp.IsConnected)
+            var cdpToClose = _cdp;
+            if (cdpToClose.IsConnected)
             {
+                // 在退回 about:blank / 断开连接前，将米哈游域下会话 Cookie（expires <= 0）提升为持久化 Cookie，
+                // 避免 :9223 登录浏览器关闭后 :9222 任务浏览器丢失登录态（使用 Storage.getCookies/setCookies，无需 Network.enable）。
+                try
+                {
+                    await PersistMihoyoSessionCookiesCoreAsync(cdpToClose, force: true, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "断开 CDP 前持久化米哈游会话 Cookie 跳过");
+                }
+
                 // 清理新文档注入脚本、恢复共享视口，并在共享 CDP 分离时退回 about:blank 停止 WebRTC 流
                 foreach (var scriptId in _registeredNewDocScriptIds)
                 {
                     try
                     {
-                        await _cdp.SendAsync("Page.removeScriptToEvaluateOnNewDocument", new { identifier = scriptId },
+                        await cdpToClose.SendAsync("Page.removeScriptToEvaluateOnNewDocument", new { identifier = scriptId },
                             CancellationToken.None, TimeSpan.FromSeconds(2)).ConfigureAwait(false);
                     }
                     catch { }
@@ -647,7 +706,7 @@ public sealed class CdpBrowserSession : IAsyncDisposable
 
                 try
                 {
-                    await _cdp.SendAsync("Emulation.clearDeviceMetricsOverride", null,
+                    await cdpToClose.SendAsync("Emulation.clearDeviceMetricsOverride", null,
                         CancellationToken.None, TimeSpan.FromSeconds(2)).ConfigureAwait(false);
                 }
                 catch { }
@@ -656,7 +715,17 @@ public sealed class CdpBrowserSession : IAsyncDisposable
                 {
                     try
                     {
-                        await _cdp.SendAsync("Page.navigate", new { url = "about:blank" },
+                        await cdpToClose.SendAsync("Page.navigate", new { url = "about:blank" },
+                            CancellationToken.None, TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                    }
+                    catch { }
+                }
+                else if (_ownedBrowserProcess is not null && !_ownedBrowserProcess.HasExited)
+                {
+                    // 独立模式下先优雅发送 Browser.close，使 Chromium 将 Cookies/LocalStorage SQLite WAL 刷盘
+                    try
+                    {
+                        await cdpToClose.SendAsync("Browser.close", null,
                             CancellationToken.None, TimeSpan.FromSeconds(2)).ConfigureAwait(false);
                     }
                     catch { }
@@ -664,7 +733,7 @@ public sealed class CdpBrowserSession : IAsyncDisposable
             }
 
             _registeredNewDocScriptIds.Clear();
-            await _cdp.DisposeAsync().ConfigureAwait(false);
+            await cdpToClose.DisposeAsync().ConfigureAwait(false);
             _cdp = null;
         }
         else
@@ -672,10 +741,21 @@ public sealed class CdpBrowserSession : IAsyncDisposable
             _registeredNewDocScriptIds.Clear();
         }
 
+        Interlocked.Exchange(ref _lastNavigatedTickMs, long.MinValue);
+        Interlocked.Exchange(ref _lastCookiePersistTickMs, long.MinValue);
+
         if (killOwnedProcess && _ownedBrowserProcess is not null)
         {
             try
             {
+                if (!_ownedBrowserProcess.HasExited)
+                {
+                    try
+                    {
+                        await _ownedBrowserProcess.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+                    }
+                    catch (TimeoutException) { }
+                }
                 if (!_ownedBrowserProcess.HasExited)
                 {
                     _ownedBrowserProcess.Kill(entireProcessTree: true);
@@ -689,6 +769,333 @@ public sealed class CdpBrowserSession : IAsyncDisposable
                 _ownedBrowserProcess = null;
             }
         }
+    }
+
+    /// <summary>
+    /// 推进米哈游域下所有会话 Cookie（<c>session == true</c> 或 <c>expires &lt;= 0</c>）为持久化 Cookie，
+    /// 防止 <c>:9223</c> 登录 Chromium 关闭后重启 <c>:9222</c> 任务 Chromium 导致会话 Cookie 丢失。
+    /// 直接使用 CDP <c>Storage.getCookies</c> / <c>Storage.setCookies</c>，无需启用 <c>Network.enable</c>。
+    /// </summary>
+    public async Task<int> PersistMihoyoSessionCookiesIfNeededAsync(bool force = false, CancellationToken ct = default)
+    {
+        var cdp = _cdp;
+        if (cdp is null || !cdp.IsConnected)
+        {
+            return 0;
+        }
+        return await PersistMihoyoSessionCookiesCoreAsync(cdp, force, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 通过 CDP <c>Storage.getCookies</c> 检查当前浏览器上下文是否已持有有效的米哈游通行证/云游戏认证 Cookie。
+    /// </summary>
+    public async Task<bool> HasMihoyoAuthCookiesAsync(CancellationToken ct = default)
+    {
+        var cdp = _cdp;
+        if (cdp is null || !cdp.IsConnected)
+        {
+            return false;
+        }
+
+        try
+        {
+            var resp = await cdp.SendAsync("Storage.getCookies", null, ct, TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            var cookies = resp?["cookies"] as JsonArray;
+            return HasMihoyoAuthCookieInArray(cookies, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "查询米哈游认证 Cookie 失败");
+            return false;
+        }
+    }
+
+    private async Task<int> PersistMihoyoSessionCookiesCoreAsync(CdpClient cdp, bool force, CancellationToken ct)
+    {
+        var nowTick = Environment.TickCount64;
+        var lastTick = Interlocked.Read(ref _lastCookiePersistTickMs);
+        if (!force && lastTick != long.MinValue && nowTick - lastTick < CookiePersistThrottleMs)
+        {
+            return 0;
+        }
+
+        JsonNode? resp;
+        try
+        {
+            resp = await cdp.SendAsync("Storage.getCookies", null, ct, TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Storage.getCookies 失败，跳过会话 Cookie 持久化");
+            return 0;
+        }
+
+        var rawCookies = resp?["cookies"] as JsonArray;
+        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var targetExpires = DateTimeOffset.UtcNow.AddDays(SessionCookiePersistDays).ToUnixTimeSeconds();
+        var (toPromote, promotedNames) = BuildSessionCookiePromotionPayloads(rawCookies, nowUnix, targetExpires);
+        if (toPromote.Count == 0)
+        {
+            Interlocked.Exchange(ref _lastCookiePersistTickMs, Environment.TickCount64);
+            return 0;
+        }
+
+        var promotedCount = 0;
+        try
+        {
+            await cdp.SendAsync("Storage.setCookies", new JsonObject { ["cookies"] = toPromote }, ct, TimeSpan.FromSeconds(5))
+                .ConfigureAwait(false);
+            promotedCount = toPromote.Count;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception batchEx)
+        {
+            _logger.LogDebug(batchEx, "批量 Storage.setCookies 失败，回退逐条持久化 ({Count} 个)", toPromote.Count);
+            foreach (var item in toPromote.OfType<JsonObject>())
+            {
+                if (await TrySetSingleCookieAsync(cdp, item, ct).ConfigureAwait(false))
+                {
+                    promotedCount++;
+                }
+            }
+        }
+
+        Interlocked.Exchange(ref _lastCookiePersistTickMs, Environment.TickCount64);
+        if (promotedCount > 0)
+        {
+            _logger.LogInformation(
+                "已将 {Count} 个米哈游会话 Cookie 持久化 ({Days} 天, pool={Pool}, account={Account}, names={Names})",
+                promotedCount, SessionCookiePersistDays, PoolName, _activeAccountTag, string.Join(",", promotedNames.Take(12)));
+        }
+        return promotedCount;
+    }
+
+    private async Task<bool> TrySetSingleCookieAsync(CdpClient cdp, JsonObject cookieParam, CancellationToken ct)
+    {
+        try
+        {
+            var payload = new JsonObject { ["cookies"] = new JsonArray(cookieParam.DeepClone()) };
+            await cdp.SendAsync("Storage.setCookies", payload, ct, TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            if (cookieParam.ContainsKey("partitionKey"))
+            {
+                try
+                {
+                    var stripped = cookieParam.DeepClone().AsObject();
+                    stripped.Remove("partitionKey");
+                    var payload = new JsonObject { ["cookies"] = new JsonArray(stripped) };
+                    await cdp.SendAsync("Storage.setCookies", payload, ct, TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+                    return true;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch { }
+            }
+            return false;
+        }
+    }
+
+    private async Task WaitForCloudDocumentReadyAsync(CdpClient cdp, TimeSpan maxWait, CancellationToken ct)
+    {
+        var deadline = Environment.TickCount64 + (long)Math.Max(500, maxWait.TotalMilliseconds);
+        while (Environment.TickCount64 < deadline)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                var ready = await cdp.EvaluateJsonAsync(
+                    "(() => /ys\\.mihoyo\\.com\\/cloud/i.test(location.href || '') && (document.readyState === 'interactive' || document.readyState === 'complete'))()",
+                    awaitPromise: false,
+                    ct,
+                    TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                if (ready?.GetValue<bool>() == true)
+                {
+                    return;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                // 导航切换执行上下文期间忽略瞬态求值异常
+            }
+
+            await Task.Delay(150, ct).ConfigureAwait(false);
+        }
+    }
+
+    public static bool IsMihoyoCookieDomain(string? rawDomain)
+    {
+        if (string.IsNullOrWhiteSpace(rawDomain)) return false;
+        var host = rawDomain.Trim().TrimStart('.').ToLowerInvariant();
+        if (host.Length == 0) return false;
+        foreach (var suffix in MihoyoCookieDomainSuffixes)
+        {
+            if (host == suffix || host.EndsWith("." + suffix, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static bool HasMihoyoAuthCookieInArray(JsonArray? rawCookies, long nowUnixSeconds)
+    {
+        if (rawCookies is null) return false;
+        foreach (var item in rawCookies.OfType<JsonObject>())
+        {
+            var name = item["name"]?.GetValue<string>() ?? string.Empty;
+            var value = item["value"]?.GetValue<string>() ?? string.Empty;
+            var domain = item["domain"]?.GetValue<string>() ?? string.Empty;
+            if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(value) || !IsMihoyoCookieDomain(domain))
+            {
+                continue;
+            }
+
+            var isSession = item["session"]?.GetValue<bool>() == true
+                            || !TryGetJsonDouble(item["expires"], out var exp)
+                            || exp <= 0;
+            if (!isSession && TryGetJsonDouble(item["expires"], out var expVal) && expVal <= nowUnixSeconds)
+            {
+                continue;
+            }
+
+            var lowerName = name.ToLowerInvariant();
+            foreach (var hint in MihoyoAuthCookieHints)
+            {
+                if (lowerName.Contains(hint, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    public static (JsonArray CookiesToSet, List<string> PromotedNames) BuildSessionCookiePromotionPayloads(
+        JsonArray? rawCookies,
+        long nowUnixSeconds,
+        long targetExpiresUnixSeconds)
+    {
+        var result = new JsonArray();
+        var names = new List<string>();
+        if (rawCookies is null) return (result, names);
+
+        foreach (var item in rawCookies.OfType<JsonObject>())
+        {
+            var name = item["name"]?.GetValue<string>() ?? string.Empty;
+            var value = item["value"]?.GetValue<string>();
+            var rawDomain = item["domain"]?.GetValue<string>() ?? string.Empty;
+            if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(value) || !IsMihoyoCookieDomain(rawDomain))
+            {
+                continue;
+            }
+
+            var hasExp = TryGetJsonDouble(item["expires"], out var exp);
+            var isSession = item["session"]?.GetValue<bool>() == true || !hasExp || exp <= 0;
+            if (!isSession)
+            {
+                // 已经是持久化 Cookie（无论仍在有效期内还是已过期）均不改动
+                _ = nowUnixSeconds;
+                continue;
+            }
+
+            var path = item["path"]?.GetValue<string>();
+            if (string.IsNullOrEmpty(path)) path = "/";
+            if (!path.StartsWith('/')) path = "/" + path;
+
+            var secure = item["secure"]?.GetValue<bool>() == true
+                         || name.StartsWith("__Secure-", StringComparison.Ordinal)
+                         || name.StartsWith("__Host-", StringComparison.Ordinal);
+            var httpOnly = item["httpOnly"]?.GetValue<bool>() == true;
+            var hostOnly = !rawDomain.StartsWith('.');
+            var normalizedHost = rawDomain.TrimStart('.');
+
+            var param = new JsonObject
+            {
+                ["name"] = name,
+                ["value"] = value,
+                ["secure"] = secure,
+                ["httpOnly"] = httpOnly,
+                ["expires"] = targetExpiresUnixSeconds,
+            };
+
+            if (name.StartsWith("__Host-", StringComparison.Ordinal))
+            {
+                // RFC 6265: __Host- Cookie 禁止指定 domain，必须 secure=true 且 path=/
+                param["url"] = $"https://{normalizedHost}/";
+                param["path"] = "/";
+                param["secure"] = true;
+            }
+            else if (hostOnly)
+            {
+                // host-only Cookie 通过 url 指定主机并省略 domain，避免 Chromium 将其改写为 .host 产生重复 Cookie
+                param["url"] = $"{(secure ? "https" : "http")}://{normalizedHost}{path}";
+                param["path"] = path;
+            }
+            else
+            {
+                param["domain"] = rawDomain;
+                param["path"] = path;
+            }
+
+            var sameSite = item["sameSite"]?.GetValue<string>();
+            if (sameSite is "Strict" or "Lax" || (sameSite == "None" && secure))
+            {
+                param["sameSite"] = sameSite;
+            }
+
+            var priority = item["priority"]?.GetValue<string>();
+            if (!string.IsNullOrEmpty(priority))
+            {
+                param["priority"] = priority;
+            }
+
+            if (item["partitionKey"] is { } partitionKey)
+            {
+                param["partitionKey"] = partitionKey.DeepClone();
+            }
+
+            result.Add(param);
+            names.Add(name);
+        }
+
+        return (result, names);
+    }
+
+    private static bool TryGetJsonDouble(JsonNode? node, out double value)
+    {
+        if (node is JsonValue v)
+        {
+            if (v.TryGetValue<double>(out value)) return true;
+            if (v.TryGetValue<long>(out var l)) { value = l; return true; }
+            if (v.TryGetValue<int>(out var i)) { value = i; return true; }
+            if (v.TryGetValue<decimal>(out var dec)) { value = (double)dec; return true; }
+        }
+        value = 0;
+        return false;
     }
 
     private static void CleanProfileLocks(string profileDir)

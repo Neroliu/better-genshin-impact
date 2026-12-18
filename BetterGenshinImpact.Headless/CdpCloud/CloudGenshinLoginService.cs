@@ -68,23 +68,58 @@ public sealed class CloudGenshinLoginService
           };
 
           const url = location.href || '';
+          const readyState = document.readyState || '';
+          const onCloudPage = /ys\.mihoyo\.com\/cloud/i.test(url);
           const sdk = window.__ysInputInject?.status ? (() => { try { return window.__ysInputInject.status(); } catch (e) { return { error: String(e) }; } })() : null;
-          const rtcOpen = sdk && sdk.rtcDataChannelState === 'open' && sdk.gameDataStarted === true;
+          const rtcOpen = Boolean(sdk && sdk.rtcDataChannelState === 'open' && sdk.gameDataStarted === true);
 
-          const hasLoginIframe = hasVisible('#mihoyo-login-platform-iframe') || hasVisible('iframe[src*="mihoyo.com"]');
-          const hasGameVideo = hasVisible('video') || hasVisible('.game-player') || hasVisible('#cloud-game-container video');
-          const hasLoading = hasVisible('.game-loading') || Boolean(findText(['正在加载', '正在为您准备游戏']));
-          const hasQueue = hasVisible("[class*='queue']") || Boolean(findText(['排队中', '当前排队', '前方还有']));
-          const hasSelectQueue = Boolean(findText(['请选择排队队列', '快速通道', '普通队列']));
+          const hasLoginIframe = hasVisible('#mihoyo-login-platform-iframe')
+            || hasVisible('iframe[src*="user.mihoyo.com"]')
+            || hasVisible('iframe[src*="account.mihoyo.com"]')
+            || hasVisible('iframe[src*="passport.mihoyo.com"]')
+            || hasVisible('iframe[src*="passport-api"]')
+            || hasVisible('iframe[src*="mihoyo.com"][src*="login"]');
+
+          // 仅识别真实云游戏视频流（.game-player / #cloud-game-container video / 含 WebRTC srcObject 的大尺寸 video），
+          // 避免未登录落地页的背景宣传 <video> 误判为 game_running / logged_in=true。
+          const hasWebRtcVideo = (() => {
+            try {
+              for (const v of document.querySelectorAll('video')) {
+                if (!visible(v) || !v.srcObject) continue;
+                const r = v.getBoundingClientRect();
+                if (r && r.width >= 320 && r.height >= 180) return true;
+              }
+            } catch (_) {}
+            return false;
+          })();
+          const hasGameVideo = hasVisible('.game-player') || hasVisible('#cloud-game-container video') || hasWebRtcVideo;
+
+          // 仅识别云游戏流加载状态（.game-loading / 正在为您准备游戏），避免 SPA 首屏通用“正在加载”误判 logged_in=true。
+          const hasLoading = hasVisible('.game-loading') || Boolean(findText(['正在为您准备游戏']));
+          const hasQueue = hasVisible("[class*='waiting-in-queue']") || Boolean(findText(['排队中', '当前排队', '前方还有']));
+          const hasSelectQueue = hasVisible("[aria-labelledby*='请选择排队队列']") || Boolean(findText(['请选择排队队列', '快速通道', '普通队列']));
           const hasDisconnected = Boolean(findText(['连接中断', '连接已断开', '重新连接']));
-          const enterBtnText = findText(['开始游戏', '进入游戏']);
-          const aidEl = document.querySelector('.user-aid, .wel-card__aid, [class*="uid"], [class*="aid"]');
-          const aidText = aidEl && visible(aidEl) ? (aidEl.textContent || '').trim() : '';
+          const enterAvailable = hasVisible('div.wel-card__content--start');
+          const enterBtnText = findText(['开始游戏', '进入游戏']) || (enterAvailable ? '开始游戏' : '');
+
+          // 仅匹配明确的米哈游通行证/云游戏账号 ID 元素，避免 [class*="aid"]/[class*="uid"] 误匹配 paid/guide/fluid 等样式。
+          const aidText = firstVisibleText([
+            'div.user-aid.wel-card__aid',
+            '.user-aid',
+            '.wel-card__aid',
+            '[class*="user-aid"]',
+            '[class*="user-uid"]',
+            '[class*="account-id"]'
+          ]);
           const hasLogout = Boolean(findText(['退出登录', '切换账号']));
-          const loggedIn = rtcOpen || hasGameVideo || hasQueue || hasLoading || Boolean(aidText) || hasLogout;
+
+          // 仅在位于云原神页面且未显示登录弹窗时，依据真实已提交的登录态标志判定 loggedIn。
+          const hasAuthEvidence = rtcOpen || hasGameVideo || hasQueue || hasSelectQueue || hasLoading || Boolean(aidText) || hasLogout;
+          const loggedIn = onCloudPage && !hasLoginIframe && hasAuthEvidence;
 
           let state = 'loading';
-          if (rtcOpen) state = 'game_running';
+          if (!onCloudPage) state = 'loading';
+          else if (rtcOpen) state = 'game_running';
           else if (hasDisconnected) state = 'disconnected';
           else if (hasGameVideo) state = 'game_running';
           else if (hasLoading) state = 'game_loading';
@@ -123,6 +158,7 @@ public sealed class CloudGenshinLoginService
           const walletSnippet = document.body ? (document.body.innerText || '').slice(0, 2000) : '';
           return {
             url,
+            ready_state: readyState,
             state,
             logged_in: loggedIn,
             has_login_iframe: hasLoginIframe,
@@ -197,7 +233,26 @@ public sealed class CloudGenshinLoginService
             var obj = await _session.Client.EvaluateJsonAsync(InspectStateJs, false, ct, TimeSpan.FromSeconds(8))
                 .ConfigureAwait(false) as JsonObject;
             var state = obj?["state"]?.GetValue<string>() ?? "loading";
-            var loggedIn = obj?["logged_in"]?.GetValue<bool>() ?? false;
+            var hasLoginIframe = obj?["has_login_iframe"]?.GetValue<bool>() ?? false;
+            var loggedIn = (obj?["logged_in"]?.GetValue<bool>() ?? false) && !hasLoginIframe && state != "login";
+
+            // 确认已进入真实登录态时立即将米哈游会话 Cookie 提升为持久化 Cookie，
+            // 确保 :9223 登录浏览器关闭后 :9222 任务浏览器能够完整继承登录态。
+            if (loggedIn)
+            {
+                try
+                {
+                    await _session.PersistMihoyoSessionCookiesIfNeededAsync(force: false, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "登录态确认后持久化米哈游会话 Cookie 跳过");
+                }
+            }
             var walletSnippet = obj?["wallet_snippet"]?.GetValue<string>() ?? string.Empty;
             var walletText = obj?["wallet_text"]?.GetValue<string>() ?? string.Empty;
             var walletRendered = obj?["wallet_rendered"]?.GetValue<bool>() ?? false;
@@ -257,7 +312,7 @@ public sealed class CloudGenshinLoginService
                 ["url"] = obj?["url"]?.GetValue<string>() ?? string.Empty,
                 ["state"] = state,
                 ["logged_in"] = loggedIn,
-                ["has_login_iframe"] = obj?["has_login_iframe"]?.GetValue<bool>() ?? false,
+                ["has_login_iframe"] = hasLoginIframe,
                 ["game_ready"] = _session.IsGameReady || state == "game_running",
                 ["rtc_data_channel_state"] = obj?["rtc_state"]?.GetValue<string>(),
                 ["game_data_started"] = obj?["game_data_started"]?.GetValue<bool>(),
@@ -417,7 +472,10 @@ public sealed class CloudGenshinLoginService
             })()
             """;
 
-        var deadline = Environment.TickCount64 + Math.Max(5, waitTimeoutSec) * 1000L;
+        var timeoutMs = Math.Max(5, waitTimeoutSec) * 1000L;
+        var deadline = Environment.TickCount64 + timeoutMs;
+        var hydrationTracker = new EnterGameHydrationTracker(timeoutMs);
+        var enterStartTick = Environment.TickCount64;
         string lastClicked = string.Empty;
         while (Environment.TickCount64 < deadline)
         {
@@ -425,6 +483,7 @@ public sealed class CloudGenshinLoginService
             await _session.RefreshSdkStatusAsync(ct).ConfigureAwait(false);
             var st = await GetStatusAsync(ct).ConfigureAwait(false);
             var state = st["state"]?.ToString() ?? string.Empty;
+            var loggedIn = st.GetValueOrDefault("logged_in") is true;
 
             if (st.GetValueOrDefault("cloud_quota") is CloudQuotaInfo quota && quota.Exhausted)
             {
@@ -441,19 +500,44 @@ public sealed class CloudGenshinLoginService
                 st["clicked"] = lastClicked;
                 return st;
             }
-            if (state == "login")
+
+            var elapsedSinceNavMs = _session.LastNavigatedTickMs != long.MinValue
+                ? _session.ElapsedSinceNavigationMs
+                : Math.Max(0, Environment.TickCount64 - enterStartTick);
+
+            var action = hydrationTracker.Evaluate(state, loggedIn, elapsedSinceNavMs);
+            if (action == EnterGameHydrationAction.CheckAuthCookiesForLogin)
+            {
+                var hasAuthCookies = await _session.HasMihoyoAuthCookiesAsync(ct).ConfigureAwait(false);
+                if (hasAuthCookies && !hydrationTracker.ReloadAttempted)
+                {
+                    _logger.LogInformation(
+                        "云原神首次加载出现登录弹窗但检测到已持久化米哈游认证 Cookie，执行一次页面刷新以重新水合登录态...");
+                    hydrationTracker.MarkReloaded();
+                    await _session.ReloadAsync(ct).ConfigureAwait(false);
+                    await Task.Delay(2000, ct).ConfigureAwait(false);
+                    continue;
+                }
+                action = EnterGameHydrationAction.AbortLoginRequired;
+            }
+
+            if (action == EnterGameHydrationAction.AbortLoginRequired)
             {
                 st["clicked"] = lastClicked;
                 st["message"] = "当前处于未登录状态，请先完成米游社扫码或短信登录";
                 return st;
             }
 
-            if (state is "signed_in_lobby" or "lobby" or "select_queue" or "disconnected")
+            if (action == EnterGameHydrationAction.ClickEnter)
             {
                 var clicked = (await cdp.EvaluateJsonAsync(clickEnterJs, false, ct).ConfigureAwait(false))?.GetValue<string>() ?? string.Empty;
                 if (!string.IsNullOrEmpty(clicked))
                 {
                     lastClicked = clicked;
+                    if (!loggedIn && state == "lobby")
+                    {
+                        hydrationTracker.MarkUnhydratedLobbyClicked();
+                    }
                     _logger.LogInformation("云原神自动点击按钮: {Button}", clicked);
                 }
             }
@@ -520,7 +604,10 @@ public sealed class CloudGenshinLoginService
         const string js = """
             (() => {
               const el = document.querySelector('#mihoyo-login-platform-iframe')
-                || document.querySelector('iframe[src*="mihoyo.com"]')
+                || document.querySelector('iframe[src*="user.mihoyo.com"]')
+                || document.querySelector('iframe[src*="account.mihoyo.com"]')
+                || document.querySelector('iframe[src*="passport.mihoyo.com"]')
+                || document.querySelector('iframe[src*="mihoyo.com"][src*="login"]')
                 || document.querySelector('[class*="login-modal"], [class*="login-dialog"]');
               if (!el) return null;
               const r = el.getBoundingClientRect();
@@ -577,5 +664,104 @@ public sealed class CloudGenshinLoginService
         {
             return string.Empty;
         }
+    }
+}
+
+public enum EnterGameHydrationAction
+{
+    Proceed,
+    WaitHydration,
+    ClickEnter,
+    CheckAuthCookiesForLogin,
+    AbortLoginRequired
+}
+
+/// <summary>
+/// 云原神任务启动阶段 SPA 登录态水合状态机：
+/// - 刚导航至 <c>ys.mihoyo.com/cloud</c> 时，避免在用户信息尚未水合前盲点未登录大厅的“开始游戏”按钮触发误弹登录框；
+/// - 出现瞬态 <c>login</c> iframe 时要求满足最短水合宽限与连续确认次数，并在持有已持久化米哈游认证 Cookie 时允许一次页面刷新恢复。
+/// </summary>
+public sealed class EnterGameHydrationTracker
+{
+    public const long DefaultUnhydratedLobbyGraceMs = 8_000;
+    public const long DefaultLoginConfirmMinElapsedMs = 6_000;
+    public const int DefaultLoginConfirmMinSamples = 3;
+
+    private readonly long _unhydratedLobbyGraceMs;
+    private readonly long _loginConfirmMinElapsedMs;
+    private readonly int _loginConfirmMinSamples;
+    private int _consecutiveLoginCount;
+
+    public EnterGameHydrationTracker(
+        long waitTimeoutMs = 120_000,
+        long? unhydratedLobbyGraceMs = null,
+        long? loginConfirmMinElapsedMs = null,
+        int loginConfirmMinSamples = DefaultLoginConfirmMinSamples)
+    {
+        var boundedTimeout = Math.Max(5_000, waitTimeoutMs);
+        _unhydratedLobbyGraceMs = unhydratedLobbyGraceMs
+            ?? Math.Min(DefaultUnhydratedLobbyGraceMs, Math.Max(2_000, boundedTimeout / 3));
+        _loginConfirmMinElapsedMs = loginConfirmMinElapsedMs
+            ?? Math.Min(DefaultLoginConfirmMinElapsedMs, Math.Max(2_000, boundedTimeout / 3));
+        _loginConfirmMinSamples = Math.Max(1, loginConfirmMinSamples);
+    }
+
+    public bool ReloadAttempted { get; private set; }
+    public bool UnhydratedLobbyClicked { get; private set; }
+    public int ConsecutiveLoginCount => _consecutiveLoginCount;
+
+    public void MarkReloaded()
+    {
+        ReloadAttempted = true;
+        _consecutiveLoginCount = 0;
+        UnhydratedLobbyClicked = false;
+    }
+
+    public void MarkUnhydratedLobbyClicked()
+    {
+        UnhydratedLobbyClicked = true;
+    }
+
+    public EnterGameHydrationAction Evaluate(string state, bool loggedIn, long elapsedSinceNavMs)
+    {
+        if (loggedIn)
+        {
+            _consecutiveLoginCount = 0;
+            return state is "signed_in_lobby" or "lobby" or "select_queue" or "disconnected"
+                ? EnterGameHydrationAction.ClickEnter
+                : EnterGameHydrationAction.Proceed;
+        }
+
+        if (state == "login")
+        {
+            _consecutiveLoginCount++;
+            if (_consecutiveLoginCount < _loginConfirmMinSamples || elapsedSinceNavMs < _loginConfirmMinElapsedMs)
+            {
+                return EnterGameHydrationAction.WaitHydration;
+            }
+            return ReloadAttempted
+                ? EnterGameHydrationAction.AbortLoginRequired
+                : EnterGameHydrationAction.CheckAuthCookiesForLogin;
+        }
+
+        _consecutiveLoginCount = 0;
+
+        if (state == "lobby")
+        {
+            if (elapsedSinceNavMs < _unhydratedLobbyGraceMs)
+            {
+                return EnterGameHydrationAction.WaitHydration;
+            }
+            return UnhydratedLobbyClicked
+                ? EnterGameHydrationAction.WaitHydration
+                : EnterGameHydrationAction.ClickEnter;
+        }
+
+        if (state == "disconnected")
+        {
+            return EnterGameHydrationAction.ClickEnter;
+        }
+
+        return EnterGameHydrationAction.WaitHydration;
     }
 }

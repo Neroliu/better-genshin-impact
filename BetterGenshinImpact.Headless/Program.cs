@@ -470,6 +470,69 @@ static void RunSelfTest(IServiceProvider sp)
     if (!taskStatus.ContainsKey("cloud_quota") || !taskStatus.ContainsKey("last_result"))
         throw new InvalidOperationException("HeadlessRuntime.GetTaskStatus missing cloud_quota or last_result");
 
+    // 6. Session-cookie persistence & SPA auth-hydration state machine self-checks (:9223 -> :9222 survival)
+    if (!CdpBrowserSession.IsMihoyoCookieDomain(".mihoyo.com")
+        || !CdpBrowserSession.IsMihoyoCookieDomain("ys.mihoyo.com")
+        || !CdpBrowserSession.IsMihoyoCookieDomain(".miyoushe.com")
+        || !CdpBrowserSession.IsMihoyoCookieDomain("api-cloudgame.mihoyo.com")
+        || CdpBrowserSession.IsMihoyoCookieDomain("evilmihoyo.com")
+        || CdpBrowserSession.IsMihoyoCookieDomain("example.com"))
+        throw new InvalidOperationException("CdpBrowserSession.IsMihoyoCookieDomain self-test failed");
+
+    var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var targetExp = nowUnix + 30L * 86400;
+    var sampleCookies = System.Text.Json.Nodes.JsonNode.Parse("""
+        [
+          {"name":"cookie_token_v2","value":"v2_tok","domain":".mihoyo.com","path":"/","expires":-1,"session":true,"httpOnly":true,"secure":true,"sameSite":"None"},
+          {"name":"cg_session","value":"abc","domain":"ys.mihoyo.com","path":"/cloud","expires":0,"session":true,"httpOnly":false,"secure":true,"sameSite":"Lax"},
+          {"name":"__Host-sid","value":"host_val","domain":"ys.mihoyo.com","path":"/","expires":-1,"session":true,"httpOnly":true,"secure":true},
+          {"name":"already_persistent","value":"keep","domain":".mihoyo.com","path":"/","expires":1999999999,"session":false,"httpOnly":true,"secure":true},
+          {"name":"empty_sentinel","value":"","domain":".mihoyo.com","path":"/","expires":-1,"session":true,"httpOnly":false,"secure":true},
+          {"name":"other_site","value":"x","domain":".example.com","path":"/","expires":-1,"session":true,"httpOnly":false,"secure":true}
+        ]
+        """) as System.Text.Json.Nodes.JsonArray;
+    var (promoted, promotedNames) = CdpBrowserSession.BuildSessionCookiePromotionPayloads(sampleCookies, nowUnix, targetExp);
+    if (promoted.Count != 3 || !promotedNames.Contains("cookie_token_v2") || !promotedNames.Contains("cg_session") || !promotedNames.Contains("__Host-sid"))
+        throw new InvalidOperationException($"Session cookie promotion self-test count/names mismatch: count={promoted.Count}, names={string.Join(",", promotedNames)}");
+    var domainCookie = promoted[0]!.AsObject();
+    if (domainCookie["domain"]?.GetValue<string>() != ".mihoyo.com" || domainCookie["url"] is not null || domainCookie["expires"]?.GetValue<long>() != targetExp)
+        throw new InvalidOperationException("Domain session cookie promotion payload invalid");
+    var hostCookie = promoted[1]!.AsObject();
+    if (hostCookie["domain"] is not null || hostCookie["url"]?.GetValue<string>() != "https://ys.mihoyo.com/cloud")
+        throw new InvalidOperationException("Host-only session cookie promotion must use url without domain");
+    var hostPrefixCookie = promoted[2]!.AsObject();
+    if (hostPrefixCookie["domain"] is not null || hostPrefixCookie["url"]?.GetValue<string>() != "https://ys.mihoyo.com/" || hostPrefixCookie["path"]?.GetValue<string>() != "/" || hostPrefixCookie["secure"]?.GetValue<bool>() != true)
+        throw new InvalidOperationException("__Host- session cookie promotion payload invalid");
+    if (!CdpBrowserSession.HasMihoyoAuthCookieInArray(sampleCookies, nowUnix))
+        throw new InvalidOperationException("HasMihoyoAuthCookieInArray failed to detect miHoYo session auth cookie");
+    var expiredOnly = System.Text.Json.Nodes.JsonNode.Parse("""
+        [{"name":"cookie_token_v2","value":"old","domain":".mihoyo.com","path":"/","expires":1000,"session":false}]
+        """) as System.Text.Json.Nodes.JsonArray;
+    if (CdpBrowserSession.HasMihoyoAuthCookieInArray(expiredOnly, nowUnix))
+        throw new InvalidOperationException("HasMihoyoAuthCookieInArray must ignore expired persistent cookies");
+
+    var tracker = new EnterGameHydrationTracker(waitTimeoutMs: 120_000);
+    if (tracker.Evaluate("lobby", loggedIn: false, elapsedSinceNavMs: 500) != EnterGameHydrationAction.WaitHydration)
+        throw new InvalidOperationException("Unhydrated lobby must wait during hydration grace window");
+    if (tracker.Evaluate("login", loggedIn: false, elapsedSinceNavMs: 1_000) != EnterGameHydrationAction.WaitHydration)
+        throw new InvalidOperationException("Single transient login iframe must not abort immediately");
+    if (tracker.Evaluate("signed_in_lobby", loggedIn: true, elapsedSinceNavMs: 2_000) != EnterGameHydrationAction.ClickEnter || tracker.ConsecutiveLoginCount != 0)
+        throw new InvalidOperationException("Hydrated signed_in_lobby must immediately proceed and reset login streak");
+    if (tracker.Evaluate("lobby", loggedIn: false, elapsedSinceNavMs: 9_000) != EnterGameHydrationAction.ClickEnter)
+        throw new InvalidOperationException("Unhydrated lobby past grace window must allow one probe click");
+    tracker.MarkUnhydratedLobbyClicked();
+    if (tracker.Evaluate("lobby", loggedIn: false, elapsedSinceNavMs: 11_000) != EnterGameHydrationAction.WaitHydration)
+        throw new InvalidOperationException("Unhydrated lobby must not spam-click after first probe click");
+    if (tracker.Evaluate("login", loggedIn: false, elapsedSinceNavMs: 7_000) != EnterGameHydrationAction.WaitHydration
+        || tracker.Evaluate("login", loggedIn: false, elapsedSinceNavMs: 9_000) != EnterGameHydrationAction.WaitHydration
+        || tracker.Evaluate("login", loggedIn: false, elapsedSinceNavMs: 11_000) != EnterGameHydrationAction.CheckAuthCookiesForLogin)
+        throw new InvalidOperationException("Confirmed login state must request auth-cookie check before abort");
+    tracker.MarkReloaded();
+    if (tracker.Evaluate("login", loggedIn: false, elapsedSinceNavMs: 1_000) != EnterGameHydrationAction.WaitHydration
+        || tracker.Evaluate("login", loggedIn: false, elapsedSinceNavMs: 4_000) != EnterGameHydrationAction.WaitHydration
+        || tracker.Evaluate("login", loggedIn: false, elapsedSinceNavMs: 6_500) != EnterGameHydrationAction.AbortLoginRequired)
+        throw new InvalidOperationException("Post-reload confirmed login state must abort with LOGIN_REQUIRED");
+
     Console.WriteLine($"SELF-TEST OK: OpenCV={OpenCvSharp.Cv2.GetVersionString()}, ONNX={sessionFactory.Runtime.Engine}, OCR={ocrFactory.ActiveModelName}, LogsPath={Global.LogsPath}");
 }
 
