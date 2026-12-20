@@ -27,6 +27,10 @@
     </b:Interaction.Triggers>
 
     <UserControl.Resources>
+        <ResourceDictionary>
+        <ResourceDictionary.MergedDictionaries>
+            <ResourceDictionary Source="../Controls/Combat/CombatTeamResources.xaml" />
+        </ResourceDictionary.MergedDictionaries>
         <!-- ContextMenu 位于独立可视树，必须通过 Freezable 代理稳定访问页面 ViewModel。 -->
         <behavior:BindingProxy x:Key="PageBindingProxy" Data="{Binding}" />
         <converters:MultiValueArrayConverter x:Key="MultiValueArrayConverter" />
@@ -548,6 +552,7 @@
                 </DataTrigger>
             </HierarchicalDataTemplate.Triggers>
         </HierarchicalDataTemplate>
+        </ResourceDictionary>
     </UserControl.Resources>
 
     <Grid Margin="16,12,16,16">
@@ -646,6 +651,9 @@
                                 <ui:MenuItem Header="设置方案…"
                                              Icon="{ui:SymbolIcon Options24}"
                                              Command="{Binding Data.ViewModel.ManageSettingsProfilesCommand, Source={StaticResource PageBindingProxy}}" />
+                                <ui:MenuItem Header="战斗队伍…"
+                                             Icon="{ui:SymbolIcon People24}"
+                                             Command="{Binding Data.ViewModel.ManageCombatTeamsCommand, Source={StaticResource PageBindingProxy}}" />
                                 <Separator />
                                 <ui:MenuItem Header="重新加载"
                                              Icon="{ui:SymbolIcon ArrowClockwise24}"
@@ -844,7 +852,7 @@
                                         </TextBlock>
                                     </StackPanel>
                                 </ui:Button>
-                                <!-- 运行账户：跟随当前账户或指定填写了 UID 的账户；账户目录只有一个账户且计划跟随当前账户时不显示，规则与新一条龙相同。 -->
+                                <!-- 运行账户：游戏里登录的账户或指定填写了 UID 的账户；账户目录只有一个账户且计划没有指定账户时不显示，规则与新一条龙相同。 -->
                                 <StackPanel Margin="0,0,10,0"
                                             VerticalAlignment="Center"
                                             Orientation="Horizontal"
@@ -867,8 +875,16 @@
                                               SelectedValuePath="Key"
                                               ItemsSource="{Binding ViewModel.RunAccountOptions, Mode=OneWay}"
                                               SelectedValue="{Binding ViewModel.SelectedRunAccountId, Mode=TwoWay}"
-                                              ToolTip="跟随当前账户：不切换，为本实例当前账户执行。指定账户：运行前切换到该账户并核验 UID，只能选择填写了 UID 的账户。"
+                                              ToolTip="游戏里登录的账户：不切换，运行开始时按画面右下角的 UID 确定。指定账户：运行前切换到该账户并核验 UID，只能选择填写了 UID 的账户。"
                                               AutomationProperties.Name="运行账户" />
+                                    <ui:Button Margin="4,0,0,0"
+                                               Padding="6"
+                                               Appearance="Transparent"
+                                               BorderThickness="0"
+                                               Command="{Binding ViewModel.ManageAccountsCommand, Mode=OneWay}"
+                                               Icon="{ui:SymbolIcon PersonAccounts24}"
+                                               ToolTip="管理账户"
+                                               AutomationProperties.Name="管理账户" />
                                     <TextBlock MaxWidth="320"
                                                Margin="8,0,0,0"
                                                VerticalAlignment="Center"
@@ -878,8 +894,37 @@
                                                TextWrapping="Wrap"
                                                Visibility="{Binding ViewModel.HasRunAccountProblem, Mode=OneWay, Converter={StaticResource BooleanToVisibilityConverter}}" />
                                 </StackPanel>
+                                <!-- 默认战斗队伍：没有单独选择队伍的战斗任务都使用它，与新一条龙页共用；计划中没有战斗任务和计划引用时不显示。 -->
+                                <StackPanel Margin="0,0,10,0"
+                                            VerticalAlignment="Center"
+                                            DataContext="{Binding ViewModel.DefaultCombatTeam, Mode=OneWay}"
+                                            Orientation="Horizontal"
+                                            Visibility="{Binding IsVisible, Mode=OneWay, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                    <ui:SymbolIcon Margin="0,0,5,0"
+                                                   VerticalAlignment="Center"
+                                                   FontSize="14"
+                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                   Symbol="People24" />
+                                    <TextBlock Margin="0,0,6,0"
+                                               VerticalAlignment="Center"
+                                               FontSize="12"
+                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                               Text="默认战斗队伍"
+                                               ToolTip="没有单独选择战斗队伍的任务都使用这支队伍" />
+                                    <ContentControl VerticalAlignment="Center"
+                                                    Content="{Binding Mode=OneWay}"
+                                                    ContentTemplate="{StaticResource CombatTeamMenuButton}"
+                                                    Focusable="False" />
+                                    <ContentControl MaxWidth="320"
+                                                    Margin="8,0,0,0"
+                                                    VerticalAlignment="Center"
+                                                    Content="{Binding Mode=OneWay}"
+                                                    ContentTemplate="{StaticResource CombatTeamWarningTemplate}"
+                                                    Focusable="False"
+                                                    Visibility="{Binding HasWarning, Mode=OneWay, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                                </StackPanel>
                                 <!--
-                                    CD 按账户（统筹设计 5.6）：账户目录有多个账户时显示，默认按计划的运行账户（指定账户或本实例当前账户）。
+                                    CD 按账户（统筹设计 5.6）：账户目录有多个账户时显示，默认按计划的运行账户（指定账户或本实例最近一次运行的账户）。
                                     临时改选只改变本页的任务树标记、摘要和路线 CD 表单，不修改计划和实例设置，切换计划或离开本页后恢复。
                                 -->
                                 <StackPanel Margin="0,0,10,0"
@@ -904,7 +949,7 @@
                                               SelectedValuePath="Key"
                                               ItemsSource="{Binding ViewModel.CooldownAccountOptions, Mode=OneWay}"
                                               SelectedValue="{Binding ViewModel.SelectedCooldownAccountId, Mode=TwoWay}"
-                                              ToolTip="任务树的路线 CD 标记、计划摘要和路线 CD 表单按这个账户的完成记录显示。默认按计划的运行账户：指定账户的计划为该账户，跟随当前账户的计划为本实例当前账户。临时改选只影响本页显示，不修改计划和实例设置，切换计划后恢复。"
+                                              ToolTip="任务树的路线 CD 标记、计划摘要和路线 CD 表单按这个账户的完成记录显示。默认按计划的运行账户：指定账户的计划为该账户，没有指定账户的计划为本实例最近一次运行的账户。临时改选只影响本页显示，不修改计划，切换计划后恢复。"
                                               AutomationProperties.Name="CD 按账户" />
                                     <TextBlock Margin="8,0,0,0"
                                                VerticalAlignment="Center"
@@ -931,12 +976,12 @@
                             </WrapPanel>
                         </StackPanel>
                         <StackPanel Grid.Column="1" VerticalAlignment="Center" Orientation="Horizontal">
-                            <!-- 查看路线 CD：跳到账户页的“路线 CD”，选中“CD 按账户”显示的账户，并按当前计划筛选。 -->
+                            <!-- 查看路线 CD：打开账户窗口的“路线 CD”，选中“CD 按账户”显示的账户，并按当前计划筛选。 -->
                             <ui:Button Margin="0,0,8,0"
                                        Command="{Binding ViewModel.ShowRouteCooldownsCommand, Mode=OneWay}"
                                        Content="查看路线 CD"
                                        Icon="{ui:SymbolIcon Timer24}"
-                                       ToolTip="到账户页查看当前显示账户的路线 CD 记录（按本计划筛选），可在那里清除记录" />
+                                       ToolTip="查看或清除这份计划用到的路线 CD 记录" />
                             <ui:Button Margin="0,0,8,0"
                                        Command="{Binding ViewModel.PreviewRunCommand, Mode=OneWay}"
                                        CommandParameter="{Binding ViewModel.SelectedDocument, Mode=OneWay}"
@@ -944,7 +989,7 @@
                                        Icon="{ui:SymbolIcon Eye24}"
                                        ToolTip="按当前配置逐项查看本次会执行还是因路线 CD 跳过，可在预览中清除记录后开始执行" />
                             <!--
-                                运行于：主实例且有在线子实例时显示，与新一条龙页共用；跟随当前账户的计划可多选，每个实例各运行一次，
+                                运行于：主实例且有在线子实例时显示，与新一条龙页共用；没有指定账户的计划可多选，每个实例各运行一次，
                                 指定账户的计划只能选一个。子实例不显示，运行提交到本实例。
                             -->
                             <controls:PuloniaRunTargetsView MaxWidth="280"
@@ -1118,6 +1163,9 @@
                                                     <ui:MenuItem Header="设置方案…"
                                                                  Icon="{ui:SymbolIcon Options24}"
                                                                  Command="{Binding Data.ViewModel.ManageSettingsProfilesCommand, Source={StaticResource PageBindingProxy}}" />
+                                                    <ui:MenuItem Header="战斗队伍…"
+                                                                 Icon="{ui:SymbolIcon People24}"
+                                                                 Command="{Binding Data.ViewModel.ManageCombatTeamsCommand, Source={StaticResource PageBindingProxy}}" />
                                                     <Separator />
                                                     <ui:MenuItem Header="粘贴到计划末尾"
                                                                  Icon="{ui:SymbolIcon ClipboardPaste24}"

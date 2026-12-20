@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
@@ -21,6 +22,8 @@ using BetterGenshinImpact.GameTask.SoloTask;
 using BetterGenshinImpact.GameTask.SoloTask.Execution;
 using BetterGenshinImpact.GameTask.AutoSkip.Audio;
 using BetterGenshinImpact.GameTask.Music.Service;
+using BetterGenshinImpact.GameTask.ResinPlan;
+using BetterGenshinImpact.GameTask.ResinPlan.Calendar;
 using BetterGenshinImpact.GameTask.QuestVoice;
 using BetterGenshinImpact.GameTask.QuestVoice.Features.Diagnostics;
 using BetterGenshinImpact.GameTask.QuestVoice.Features.Routing;
@@ -322,14 +325,14 @@ public partial class App : Application
                 services.AddView<OneDragonFlowPage, OneDragonFlowViewModel>();
                 services.AddView<PuloniaTaskPlanPage, PuloniaTaskPlanViewModel>();
                 services.AddView<PuloniaOneDragonPage, PuloniaOneDragonViewModel>();
-                services.AddView<PuloniaTaskHistoryPage, PuloniaTaskHistoryViewModel>();
-                // Pulonia 账户页：本实例当前账户、账户列表与详情，取代原账户管理窗口
-                services.AddView<PuloniaAccountsPage, PuloniaAccountsPageViewModel>();
-                services.AddView<AccountRecordsPage, AccountRecordsPageViewModel>();
+                // 执行记录与账户是独立窗口，由窗口服务打开；单例的执行记录只供任务计划页“执行记录”页签使用，窗口另建实例
+                services.AddSingleton<PuloniaTaskHistoryViewModel>();
+                services.AddSingleton<BetterGenshinImpact.ViewModel.Windows.Pulonia.PuloniaAccountsViewModel>();
+                services.AddSingleton<BetterGenshinImpact.ViewModel.Pages.Pulonia.IPuloniaWindowService,
+                    BetterGenshinImpact.View.Windows.Pulonia.PuloniaWindowService>();
+                // 账户库存：按账户保存在 Pulonia 账户目录内，显示在账户窗口“库存”页签；脚本与 JSON 文件写入同一份数据。
                 services.AddSingleton<InventoryCatalog>();
                 services.AddSingleton<InventoryStore>();
-                // 狛荷屋接入 Pulonia 账户目录：账户 UID 修改时数据目录随之改名，删除账户时一并删除狛荷屋记录。
-                services.AddSingleton<IPuloniaAccountDataHandler, AccountRecordsAccountDataHandler>();
                 services.AddSingleton<InventoryIconCache>();
                 // 图标需要重新扫描或上传才能补齐，独立登记并要求确认清理。
                 services.AddSingleton<IStorageAreaProvider>(sp => sp.GetRequiredService<InventoryIconCache>());
@@ -426,12 +429,12 @@ public partial class App : Application
                 services.AddSingleton<IScriptService, ScriptService>();
                 // Pulonia：纯任务保持无游戏依赖；游戏能力通过统一协调器按需准备会话和输入所有权。
                 services.AddSingleton<PuloniaTaskStore>();
-                // Pulonia 账户：实例键由实例上下文映射，账户服务负责账户目录与各实例当前账户。
+                // Pulonia 账户：实例键由实例上下文映射，账户服务负责账户目录、账户占用与账户进度。
                 // 开发期不做数据迁移：旧格式的 User/Pulonia 数据直接删除后重建。
                 services.AddSingleton<IPuloniaInstanceKeyProvider>(sp =>
                     PuloniaInstanceKeyProvider.FromContext(sp.GetRequiredService<InstanceBootstrap>().Context));
                 services.AddSingleton<IPuloniaAccountService, PuloniaAccountService>();
-                // 本实例的在线标记 online.lock：所有实例启动时打开并保持到退出，供其他实例做切换前检查
+                // 本实例的在线标记 online.lock：所有实例启动时打开并保持到退出，供触发器设置页判断实例是否在线
                 services.AddSingleton<PuloniaInstancePresence>();
                 services.AddHostedService(sp => sp.GetRequiredService<PuloniaInstancePresence>());
                 services.AddSingleton<PuloniaTaskBuilder>();
@@ -471,7 +474,7 @@ public partial class App : Application
                     () => sp.GetRequiredService<InstanceService>(),
                     sp.GetRequiredService<ILogger<PuloniaRunDispatchHost>>()));
                 services.AddHostedService(sp => sp.GetRequiredService<PuloniaRunDispatchHost>());
-                // 执行记录跨实例显示：合并本实例运行、其他实例 state.json 与共享历史，按修改标记缓存；执行记录页、新一条龙页与标题栏共用
+                // 执行记录跨实例显示：合并本实例运行、其他实例 state.json 与共享历史，按修改标记缓存；执行记录、账户窗口、新一条龙页与标题栏共用
                 services.AddSingleton(sp => new PuloniaRunOverview(
                     sp.GetRequiredService<IPuloniaTaskService>(),
                     sp.GetRequiredService<PuloniaTaskStore>(),
@@ -479,8 +482,8 @@ public partial class App : Application
                 services.AddSingleton(TimeProvider.System);
                 services.AddSingleton<PuloniaTaskTriggerHost>();
                 services.AddHostedService(sp => sp.GetRequiredService<PuloniaTaskTriggerHost>());
-                // Pulonia 任务计划页、新一条龙页与账户页共用同一编辑会话；共享设置、路线 CD 与运行预览窗口由视图层提供。
-                // 路线 CD 总览只在账户页使用，由账户页视图模型按会话创建，不再单独注册。
+                // Pulonia 任务计划页、新一条龙页与账户窗口共用同一编辑会话；共享设置、路线 CD 与运行预览窗口由视图层提供。
+                // 路线 CD 总览只在账户窗口使用，由账户窗口的视图模型按会话创建，不再单独注册。
                 services.AddSingleton<BetterGenshinImpact.ViewModel.Pages.Pulonia.PuloniaPlanEditingSession>();
                 // 触发设置的实例目录：执行实例选项（含未在线的云原神实例）、在线判断与其他实例的触发游标
                 services.AddSingleton(sp => new BetterGenshinImpact.ViewModel.Pages.Pulonia.PuloniaTriggerInstanceCatalog(
@@ -490,8 +493,14 @@ public partial class App : Application
                     sp.GetRequiredService<WebViewInstanceStore>()));
                 services.AddSingleton<BetterGenshinImpact.ViewModel.Pages.Pulonia.IPuloniaTaskSettingsDialogs,
                     BetterGenshinImpact.View.Windows.Pulonia.PuloniaTaskSettingsDialogs>();
+                // 战斗队伍目录与窗口；任务设置、默认队伍选择与体力计划只依赖视图模型层接口。
+                services.AddSingleton<BetterGenshinImpact.ViewModel.Combat.ICombatTeamService,
+                    BetterGenshinImpact.View.Windows.Pulonia.CombatTeamService>();
                 // 树脂设置公共弹窗；各宿主页面在后续接入时只依赖视图模型层接口。
                 services.AddSingleton<BetterGenshinImpact.ViewModel.Resin.IResinSettingsDialogs, ResinSettingsDialogs>();
+                // 体力计划的活动日历与时钟：设置页预览和运行共用；时钟只在附加调试器时可以改成模拟时间。
+                services.AddSingleton<ResinEventCalendarService>();
+                services.AddSingleton<ResinPlanClock>();
                 // 体力计划子任务设置弹窗；设置视图模型只依赖接口，隔离环境下不打开窗口。
                 services.AddSingleton<BetterGenshinImpact.ViewModel.SoloTaskSettings.IResinPlanSettingsDialogs, ResinPlanSettingsDialogs>();
                 services.AddSingleton<IMusicScoreParser, MusicScoreParser>();
@@ -859,9 +868,21 @@ public partial class App : Application
 
     private static bool IsV8EngineReleasedException(Exception? ex)
     {
+        if (ex is AggregateException ae)
+        {
+            var innerExceptions = ae.Flatten().InnerExceptions;
+            return innerExceptions.Count > 0 && innerExceptions.All(IsV8EngineReleasedException);
+        }
+
         while (ex != null)
         {
             if (ex.Message?.Contains("V8 object has been released") == true)
+            {
+                return true;
+            }
+
+            if (ex is ObjectDisposedException ode
+                && ode.ObjectName?.StartsWith("Microsoft.ClearScript.V8.") == true)
             {
                 return true;
             }

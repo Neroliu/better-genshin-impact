@@ -82,7 +82,7 @@ public partial class PuloniaPlanEditingSession : ObservableObject
     public PuloniaRunDispatcher? RunDispatcher { get; }
 
     /// <summary>
-    /// 账户目录、实例当前账户与账户进度（完成记录）的应用服务；路线 CD 标记、总览与清除记录都经过它。
+    /// 账户目录与账户进度（完成记录）的应用服务；路线 CD 标记、总览与清除记录都经过它。
     /// </summary>
     public IPuloniaAccountService AccountService { get; }
 
@@ -102,14 +102,21 @@ public partial class PuloniaPlanEditingSession : ObservableObject
     internal IEnumerable<PuloniaTaskPlanDocumentViewModel> AllDocuments => Documents.Concat(OneDragonDocuments);
 
     /// <summary>
-    /// 其他页面（例如账户页概况中的“指定了该账户的计划”）请求打开的计划 ID；任务计划页或新一条龙页进入时取走并选中。
+    /// 其他界面（例如账户窗口中“指定了这个账户的计划”）请求打开的计划 ID；任务计划页或新一条龙页进入时取走并选中。
     /// 会话是单例，请求只保留最后一次。
     /// </summary>
     private string? _pendingOpenPlanId;
 
+    /// <summary>有新的打开计划请求；正在显示的计划页面据此立即选中，此时导航不会让页面重新进入。</summary>
+    internal event EventHandler? OpenPlanRequested;
+
     /// <summary>记下要打开的计划，调用方随后导航到对应页面。</summary>
     /// <param name="planId">计划 ID</param>
-    internal void RequestOpenPlan(string planId) => _pendingOpenPlanId = planId;
+    internal void RequestOpenPlan(string planId)
+    {
+        _pendingOpenPlanId = planId;
+        OpenPlanRequested?.Invoke(this, EventArgs.Empty);
+    }
 
     /// <summary>
     /// 取走打开计划的请求：请求的计划在 <paramref name="documents"/> 中时返回它并清除请求，否则保留请求（属于另一个页面）。
@@ -146,7 +153,7 @@ public partial class PuloniaPlanEditingSession : ObservableObject
     /// <param name="clipboard">跨计划剪贴板。</param>
     /// <param name="taskService">任务服务。</param>
     /// <param name="resourceCatalog">资源索引。</param>
-    /// <param name="accountService">账户目录、实例当前账户与账户进度；为空时按主实例使用同一存储建立（测试用）。</param>
+    /// <param name="accountService">账户目录与账户进度；为空时按主实例使用同一存储建立（测试用）。</param>
     /// <param name="runDispatcher">主实例把运行整次下发到子实例的客户端；为空时只能在本实例运行（测试用）。</param>
     public PuloniaPlanEditingSession(PuloniaTaskStore store, PuloniaTaskClipboardService clipboard,
         IPuloniaTaskService taskService, PuloniaTaskResourceCatalog resourceCatalog,
@@ -180,9 +187,10 @@ public partial class PuloniaPlanEditingSession : ObservableObject
         IsBusy = true;
         try
         {
-            // 1. 读取设置方案、计划和编辑器展开状态；损坏的方案与计划文件都被跳过并提示，文件保留在磁盘上
+            // 1. 读取设置方案、战斗队伍、计划和编辑器展开状态；损坏的方案与计划文件都被跳过并提示，文件保留在磁盘上
             var profiles = await _store.ListProfilesAsync();
             _profiles = profiles.Items;
+            var combatTeamFailure = await ReloadCombatTeamsAsync();
             var plans = await _store.ListPlansWithFailuresAsync();
             var viewState = await LoadViewStateAsync();
 
@@ -200,6 +208,8 @@ public partial class PuloniaPlanEditingSession : ObservableObject
             var failures = plans.Failures.Concat(profiles.Failures).ToArray();
             var failureNotice = failures.Length == 0 ? null
                 : $"有 {failures.Length} 个计划或设置方案文件无法读取，已跳过（文件未删除）：" + string.Join("；", failures.Select(item => item.ToString()));
+            if (combatTeamFailure is not null)
+                failureNotice = failureNotice is null ? combatTeamFailure : failureNotice + "\n" + combatTeamFailure;
             LoadMessage = string.Join("\n", new[] { TaskService.RecoveryNotice, failureNotice }.OfType<string>()) is { Length: > 0 } notice
                 ? notice
                 : $"已加载 {Documents.Count} 个计划和 {_profiles.Count} 个设置方案。";
@@ -272,6 +282,7 @@ public partial class PuloniaPlanEditingSession : ObservableObject
     private void AddDocument(PuloniaTaskPlanDocumentViewModel document)
     {
         document.SetDefinitions(TaskService.Definitions);
+        document.SetCombatTeams(CombatTeams);
         if (document.Purpose == PuloniaTaskPlanPurpose.OneDragon) OneDragonDocuments.Add(document);
         else Documents.Add(document);
         document.Changed += OnDocumentChanged;
@@ -696,11 +707,10 @@ public partial class PuloniaPlanEditingSession : ObservableObject
     /// </summary>
     /// <param name="document">要运行的计划。</param>
     /// <param name="targets">执行实例：null 表示本实例，其余为在线子实例。</param>
-    /// <param name="allowDisplaceOnlineInstance">用户已确认本实例的运行切换账户时可以把其他在线实例挤下线（统筹设计 4.6）；只用于本地提交。</param>
     /// <param name="startTaskAddress">从这个节点地址开始运行；为空时从头运行，只用于本地提交。</param>
     /// <returns>每个实例的提交结果；保存未通过时为空。</returns>
     internal async Task<IReadOnlyList<PuloniaRunSubmitResult>> RunPlanOnTargetsAsync(PuloniaTaskPlanDocumentViewModel document,
-        IReadOnlyList<InstanceEndpoint?> targets, bool allowDisplaceOnlineInstance = false, string? startTaskAddress = null)
+        IReadOnlyList<InstanceEndpoint?> targets, string? startTaskAddress = null)
     {
         if (!CanRunDocument(document) || targets.Count == 0)
             return [];
@@ -724,8 +734,7 @@ public partial class PuloniaPlanEditingSession : ObservableObject
                     {
                         PlanId = document.Id,
                         StartTaskAddress = startTaskAddress,
-                        Source = "ui",
-                        AllowDisplaceOnlineInstance = allowDisplaceOnlineInstance
+                        Source = "ui"
                     })
                     : await (RunDispatcher ?? throw new InvalidOperationException("当前实例不支持把计划下发到子实例。"))
                         .SubmitAsync(target, document.Id, revision);

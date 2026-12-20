@@ -15,6 +15,7 @@
    <ResourceDictionary.MergedDictionaries>
     <ResourceDictionary Source="../Controls/PuloniaOneDragonResources.xaml"/>
     <ResourceDictionary Source="../Controls/PuloniaOneDragonParameterResources.xaml"/>
+    <ResourceDictionary Source="../Controls/Combat/CombatTeamResources.xaml"/>
    </ResourceDictionary.MergedDictionaries>
    <!-- 弹出菜单跨可视树，显式携带节点与所属编辑会话。 -->
    <behavior:BindingProxy x:Key="DragonProxy" Data="{Binding ViewModel, Mode=OneWay}"/>
@@ -49,35 +50,40 @@
   </ResourceDictionary>
  </UserControl.Resources>
  <Grid Margin="22,16,8,12" IsEnabled="{Binding ViewModel.IsReady, Mode=OneWay}">
-  <Grid.ColumnDefinitions><ColumnDefinition Width="*" MaxWidth="300" MinWidth="240"/><ColumnDefinition Width="2*"/></Grid.ColumnDefinitions>
+  <Grid.ColumnDefinitions><ColumnDefinition Width="*" MaxWidth="300" MinWidth="264"/><ColumnDefinition Width="2*"/></Grid.ColumnDefinitions>
   <!-- 左侧沿用老一条龙的平面任务清单；分组和引用作为一行，拖拽只排序。 -->
   <DockPanel>
    <Grid DockPanel.Dock="Top" Margin="0,0,10,10">
-    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
     <TextBlock Text="任务列表" FontSize="16" FontWeight="Bold" VerticalAlignment="Center"/>
     <!-- 开始按钮携带本入口配置，不能取历史或普通任务计划菜单的选择。 -->
     <ui:Button Grid.Column="1" Margin="0,0,6,0" Appearance="Primary" Icon="{ui:SymbolIcon Play24}" Command="{Binding ViewModel.RunCommand, Mode=OneWay}" ToolTip="开始一条龙"/>
     <!-- 停止当前配置的活动运行，无论它在主实例还是子实例上执行。 -->
     <ui:Button Grid.Column="2" Margin="0,0,6,0" Icon="{ui:SymbolIcon Stop24}" Command="{Binding ViewModel.StopCurrentRunCommand, Mode=OneWay}" ToolTip="停止当前配置"/>
-    <ui:DropDownButton Grid.Column="3" Icon="{ui:SymbolIcon MoreHorizontal24}" ToolTip="更多操作">
+    <!-- 撤销当前配置最近一次编辑（删除、排序、设置修改等）；没有可撤销的编辑或未选择配置时禁用，禁用时仍显示提示。 -->
+    <ui:Button Grid.Column="3" Margin="0,0,6,0" Icon="{ui:SymbolIcon ArrowUndo24}" Command="{Binding ViewModel.SelectedConfiguration.UndoCommand, Mode=OneWay}"
+     IsEnabled="{Binding ViewModel.SelectedConfiguration, Converter={StaticResource NotNullConverter}, Mode=OneWay}"
+     ToolTip="撤销上次编辑" ToolTipService.ShowOnDisabled="True" AutomationProperties.Name="撤销"/>
+    <ui:DropDownButton Grid.Column="4" Icon="{ui:SymbolIcon MoreHorizontal24}" ToolTip="更多操作">
      <ui:DropDownButton.Flyout><ContextMenu>
       <MenuItem Header="引用已有任务计划…" Command="{Binding Data.AddPlanReferenceCommand, Source={StaticResource DragonProxy}, Mode=OneWay}"/>
       <MenuItem Header="添加任务" ItemsSource="{Binding Data.AddTaskMenu, Source={StaticResource DragonProxy}, Mode=OneWay}"
                 ItemContainerStyle="{StaticResource AddTaskMenuItemStyle}"/>
       <Separator/>
       <MenuItem Header="执行记录" Command="{Binding Data.ShowHistoryCommand, Source={StaticResource DragonProxy}, Mode=OneWay}"/>
-      <!-- 跳到账户页的“路线 CD”，选中这份配置按运行账户设置选出的账户，并按这份配置筛选。 -->
+      <!-- 打开账户窗口的“路线 CD”，选中这份配置按运行账户设置选出的账户，并按这份配置筛选。 -->
       <MenuItem Header="查看路线 CD" Command="{Binding Data.ShowRouteCooldownsCommand, Source={StaticResource DragonProxy}, Mode=OneWay}"
-                ToolTip="到账户页查看这份配置用到的路线 CD 记录，可在那里清除记录"/>
-      <MenuItem Header="账户管理" Command="{Binding Data.ManageGenshinAccountsCommand, Source={StaticResource DragonProxy}, Mode=OneWay}"/>
+                ToolTip="查看或清除这份配置用到的路线 CD 记录"/>
+      <MenuItem Header="管理账户" Command="{Binding Data.ManageGenshinAccountsCommand, Source={StaticResource DragonProxy}, Mode=OneWay}"/>
       <MenuItem Header="定时与热键" Command="{Binding Data.ShowTriggersCommand, Source={StaticResource DragonProxy}, Mode=OneWay}"/>
-      <MenuItem Header="撤销最近编辑" Command="{Binding Data.UndoConfigurationCommand, Source={StaticResource DragonProxy}, Mode=OneWay}"/>
       <Separator/>
       <!-- 配置级共享设置写在配置根节点，传给清单中的全部任务；方案可被多份配置和任务计划复用。 -->
       <MenuItem Header="配置共享设置…" ToolTip="修改会传给这份配置中的全部任务，任务自身的修改优先"
                 Command="{Binding Data.ConfigurePlanSharedSettingsCommand, Source={StaticResource DragonProxy}, Mode=OneWay}"/>
       <MenuItem Header="设置方案…" ToolTip="管理可复用的共享设置方案"
                 Command="{Binding Data.ManageSettingsProfilesCommand, Source={StaticResource DragonProxy}, Mode=OneWay}"/>
+      <MenuItem Header="战斗队伍…" ToolTip="管理秘境、首领、幽境危战和地脉花选用的队伍与战斗策略"
+                Command="{Binding Data.ManageCombatTeamsCommand, Source={StaticResource DragonProxy}, Mode=OneWay}"/>
       <Separator/>
       <MenuItem Header="导入旧配置" Command="{Binding Data.ImportLegacyCommand, Source={StaticResource DragonProxy}, Mode=OneWay}"/>
       <MenuItem Header="查看导入报告" Command="{Binding Data.ShowImportReportCommand, Source={StaticResource DragonProxy}, Mode=OneWay}"/>
@@ -85,12 +91,23 @@
     </ui:DropDownButton>
    </Grid>
    <!--
-    运行于：主实例与在线子实例，与任务计划页共用；跟随当前账户的配置可多选，每个实例各运行一次，指定账户的配置只能选一个。
-    子实例使用它自己的当前账户运行，运行状态与完成记录由执行它的实例保存。只有主实例且有在线子实例时显示。
+    运行于：主实例与在线子实例，与任务计划页共用；没有指定账户的配置可多选，每个实例各运行一次，指定账户的配置只能选一个。
+    每个实例为那里游戏里登录的账户执行，运行状态与完成记录由执行它的实例保存。只有主实例且有在线子实例时显示。
    -->
    <controls:PuloniaRunTargetsView DockPanel.Dock="Top" Margin="0,0,10,8"
     DataContext="{Binding ViewModel.RunTargets, Mode=OneWay}"
     Visibility="{Binding IsChoiceVisible, Mode=OneWay, Converter={StaticResource DragonBoolVisibility}}"/>
+   <!-- 默认战斗队伍：没有单独选择队伍的战斗任务都使用它，与任务计划页共用；清单中没有战斗任务时不显示。 -->
+   <StackPanel DockPanel.Dock="Top" Margin="0,0,10,8" DataContext="{Binding ViewModel.DefaultCombatTeam, Mode=OneWay}"
+    Visibility="{Binding IsVisible, Mode=OneWay, Converter={StaticResource DragonBoolVisibility}}">
+    <DockPanel>
+     <TextBlock Text="默认战斗队伍" FontSize="12" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+      ToolTip="没有单独选择战斗队伍的任务都使用这支队伍"/>
+     <ContentControl HorizontalAlignment="Right" Content="{Binding Mode=OneWay}" ContentTemplate="{StaticResource CombatTeamMenuButton}" Focusable="False"/>
+    </DockPanel>
+    <ContentControl Margin="0,4,0,0" HorizontalContentAlignment="Stretch" Content="{Binding Mode=OneWay}" ContentTemplate="{StaticResource CombatTeamWarningTemplate}"
+     Focusable="False" Visibility="{Binding HasWarning, Mode=OneWay, Converter={StaticResource DragonBoolVisibility}}"/>
+   </StackPanel>
    <Separator DockPanel.Dock="Top" Margin="0,0,10,8"/>
    <TextBlock DockPanel.Dock="Bottom" Margin="0,10,10,0" Text="{Binding ViewModel.ExecutionStatusText, Mode=OneWay}" TextWrapping="Wrap" FontSize="12" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
    <TextBlock DockPanel.Dock="Bottom" Margin="0,6,10,0" Text="{Binding ViewModel.AccountMessage, Mode=OneWay}" TextWrapping="Wrap" FontSize="12">
@@ -175,11 +192,11 @@
      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
      <DockPanel LastChildFill="False">
       <TextBlock DockPanel.Dock="Left" Text="配置" FontSize="16" FontWeight="Bold" VerticalAlignment="Center"/>
-      <!-- 计划指定了账户，或账户目录有多个账户时显示运行账户；只有一个账户且跟随当前账户时不显示。 -->
+      <!-- 计划指定了账户，或账户目录有多个账户时显示运行账户；只有一个账户且没有指定账户时不显示。 -->
       <ui:Button DockPanel.Dock="Right" Margin="10,0,0,0" Padding="8,4" Appearance="Transparent"
                  Command="{Binding ViewModel.SelectAccountPreparationCommand, Mode=OneWay}"
                  Visibility="{Binding ViewModel.ShowRunAccountEntry, Mode=OneWay, Converter={StaticResource DragonBoolVisibility}}"
-                 ToolTip="这份配置为哪个账户运行：跟随本实例当前账户，或运行前切换到指定账户并核验 UID；点击查看或修改。"
+                 ToolTip="这份配置为哪个账户运行：游戏里登录的账户，或运行前切换到指定账户并核验 UID；点击查看或修改。"
                  AutomationProperties.Name="{Binding ViewModel.RunAccountText, Mode=OneWay}">
        <StackPanel Orientation="Horizontal">
         <ui:SymbolIcon Symbol="PeopleSwap24" Margin="0,0,6,0"/>
@@ -199,13 +216,13 @@
     <StackPanel Margin="0,0,18,0">
      <StackPanel Visibility="{Binding ViewModel.IsAccountPreparationSelected, Converter={StaticResource DragonBoolVisibility}, Mode=OneWay}">
       <TextBlock Text="运行账户" FontSize="16" FontWeight="SemiBold" Margin="4,0,0,12"/>
-      <ui:CardControl Margin="0,0,0,12"><ui:CardControl.Header><StackPanel><TextBlock Text="本配置的运行账户"/><TextBlock Text="跟随当前账户：不切换，为本实例当前账户执行。指定账户：运行前切换到该账户并核验 UID，只能选择填写了 UID 的账户。" TextWrapping="Wrap" FontSize="12"/></StackPanel></ui:CardControl.Header>
+      <ui:CardControl Margin="0,0,0,12"><ui:CardControl.Header><StackPanel><TextBlock Text="本配置的运行账户"/><TextBlock Text="游戏里登录的账户：不切换，运行开始时按画面右下角的 UID 确定。指定账户：运行前切换到该账户并核验 UID，只能选择填写了 UID 的账户。" TextWrapping="Wrap" FontSize="12"/></StackPanel></ui:CardControl.Header>
        <ComboBox MinWidth="200" DisplayMemberPath="Value" SelectedValuePath="Key" ItemsSource="{Binding ViewModel.RunAccountOptions, Mode=OneWay}" SelectedValue="{Binding ViewModel.SelectedGenshinAccountId, Mode=TwoWay}"/>
       </ui:CardControl>
       <!-- 指定的账户已删除或没有 UID 时提示重新选择，与任务计划页一致。 -->
       <TextBlock Text="{Binding ViewModel.RunAccountProblem, Mode=OneWay}" TextWrapping="Wrap" Margin="4,0,0,12" Foreground="{DynamicResource SystemFillColorCautionBrush}"
                  Visibility="{Binding ViewModel.HasRunAccountProblem, Converter={StaticResource DragonBoolVisibility}, Mode=OneWay}"/>
-      <ui:Button Content="管理账户与登录资料" Command="{Binding ViewModel.ManageGenshinAccountsCommand, Mode=OneWay}" ToolTip="跳转到账户页"/>
+      <ui:Button Content="管理账户" Command="{Binding ViewModel.ManageGenshinAccountsCommand, Mode=OneWay}" ToolTip="新增账户，填写 UID 或自动切换需要的登录资料"/>
       <TextBlock Text="{Binding ViewModel.AccountMessage, Mode=OneWay}" TextWrapping="Wrap" Margin="0,12,0,0"/>
      </StackPanel>
      <TextBlock Text="选择左侧任务查看配置。" Margin="4,10"><TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding ViewModel.SelectedTask, Mode=OneWay}" Value="{x:Null}"><Setter Property="Visibility" Value="Visible"/></DataTrigger><DataTrigger Binding="{Binding ViewModel.IsAccountPreparationSelected, Mode=OneWay}" Value="True"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></TextBlock.Style></TextBlock>

@@ -176,14 +176,14 @@ Pulonia 跨实例运行采用一步下发，见[统筹设计 6.3](instance-accou
 
 - 根只请求子实例“运行计划 P”，不逐个派发节点。负载只有计划 ID、修订号等字段，不携带快照，不再需要约 900 KB 的派发负载上限。
 - 子实例收到 `pulonia.run.submit` 后读取共享的计划文件。修订号不一致时拒绝，提示“计划已变更，请重新运行”；一致时生成快照，放入本实例队列，立即回复运行 ID。
-- 之后由子实例协调和落盘：按自己的当前账户确定运行账户，执行节点，把运行状态写入本实例的 `User/Pulonia/instances/<目录名>/state.json`，完成记录写入运行账户的 `User/Pulonia/accounts/<账户 ID>/`，历史写入共享的 `User/Pulonia/history/`。根不为下发的运行另存记录。
+- 之后由子实例协调和落盘：读取自己游戏画面的 UID 确定运行账户，执行节点，把运行状态写入本实例的 `User/Pulonia/instances/<目录名>/state.json`，完成记录写入运行账户的 `User/Pulonia/accounts/<账户 ID>/`，历史写入共享的 `User/Pulonia/history/`。根不为下发的运行另存记录。
 - 每个实例有自己的队列。同一实例串行，不同实例之间并行；同一账户不能同时在两个实例运行，由账户占用文件保证，不经过 IPC。
 - 根崩溃或管道断开时，子实例已接受的运行照常执行；断开期间根页面把这些运行显示为“连接断开，状态未知”，不能远程停止。子实例重新连上根后，补发一次根所下发、尚未结束的运行状态。根的正常退出仍受退出保护限制（统筹设计 A2）。
 - `pulonia.run.changed` 只回报根下发的运行。子实例自己从界面、定时触发器或 `--pulonia-run` 提交的运行不经过 IPC，也不回报。
 - 一步下发只用于根界面上的手动运行（“运行于”选了子实例）。定时由执行实例自己检查，计划热键只在根（主实例）执行，都不经过 IPC，见[统筹设计 6.4](instance-account-model.md#64-触发器)。
 - 方向不变：子实例不能向根或其他子实例下发运行。
 
-实施状态（2026-11-01 已实施）：根由 `PuloniaRunDispatcher` 下发、停止并在内存中跟踪本次进程下发的运行；子实例由 `PuloniaRunDispatchHost` 接受（请求来源记为 `dispatch`，运行记录的 `instance` 为子实例），停止只发出取消、不等待运行结束；两侧经 `IPuloniaRunTransport`（由 `InstanceService` 实现）通信，方向校验在 `PuloniaRunMessageHandler`。根等待 submit 响应最多 30 秒。“运行于”多选和执行记录页显示所有实例的运行也已实施。
+实施状态（2026-11-01 已实施）：根由 `PuloniaRunDispatcher` 下发、停止并在内存中跟踪本次进程下发的运行；子实例由 `PuloniaRunDispatchHost` 接受（请求来源记为 `dispatch`，运行记录的 `instance` 为子实例），停止只发出取消、不等待运行结束；两侧经 `IPuloniaRunTransport`（由 `InstanceService` 实现）通信，方向校验在 `PuloniaRunMessageHandler`。根等待 submit 响应最多 30 秒。“运行于”多选和执行记录显示所有实例的运行也已实施。
 
 相对鼠标批次结构：
 

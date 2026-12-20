@@ -6,10 +6,10 @@
 
 ## 文档列表
 
-- [Pulonia 任务系统架构总览](pulonia/README.md)（路线图与验收状态见 [pulonia/roadmap.md](pulonia/roadmap.md)；旧入口 [automation-system.md](automation-system.md) 保留为跳转页）
+- [Pulonia 任务系统概要设计](pulonia/README.md)（用户故事见 [pulonia/requirements.md](pulonia/requirements.md)，进度见 [pulonia/roadmap.md](pulonia/roadmap.md)；旧入口 [automation-system.md](automation-system.md) 保留为跳转页）
 - [三种实例的能力边界与 IPC 规划](instance-capability-boundaries.md)（现状核对与后续规划）
-- [实例、账户、配置与路线 CD 统筹设计](instance-account-model.md)（第 3 版，方向已确认；第 13 节的 7 个步骤已于 2026-11-01 实施，待用户验收；账户归入 Pulonia，用户设置实例当前账户，切换时严格核验 UID、跟随当前账户时只比对提示；账本改为按账户存放的完成记录；各实例自己协调运行，主实例一步下发；触发器按执行实例触发）
-- [Pulonia 核心概念简化：账户、任务、游戏实例](core-concepts.md)（概要设计第 2 版，待确认，未实施；运行开始时由游戏右下角的 UID 决定账户，删除“实例当前账户”及其比对、提示和检查；标题栏账户徽标与子实例图标合并为胶囊；确认后将修改统筹设计的账户部分）
+- [实例、账户、配置与路线 CD 统筹设计](instance-account-model.md)（第 4 版，已实施，待用户验收；账户归入 Pulonia，由游戏画面的 UID 决定；账本改为按账户存放的完成记录；各实例自己协调运行，主实例一步下发；触发器按执行实例触发）
+- [Pulonia 核心概念简化：账户、任务、游戏实例](core-concepts.md)（概要设计第 2 版，已于 2026-12-18 实施，待用户验收；运行开始时由游戏右下角的 UID 决定账户，删除“实例当前账户”及其比对、提示和检查；标题栏账户徽标与子实例图标合并为胶囊；统筹设计已同步为第 4 版）
 - [BetterGI 多实例命名管道协议](multi-instance-ipc.md)
 - [BetterGI 输入层 InputHub 设计](input-hub.md)
 - [键鼠监听与热键重构](input-monitor-hotkey.md)（第 1 版，待确认；全局钩子收归 `GlobalInputMonitor`，热键收归 `HotkeyService`，键鼠监听支持组合键，热键输入控件改造）
@@ -23,6 +23,7 @@
 - [独立任务合同重构：ISoloTask 泛型化](task-contract.md)（核心迁移已完成，统一会话租约待实施；2026-10-24 核对）
 - [自动战斗策略统一：策略模型、键鼠录制实现与策略选择控件](auto-fight-strategy.md)（第 3 版，已确认）
 - [树脂使用设置统一：弹窗界面、参数合同与任务适配](resin-usage-settings.md)（第 3 版，已实施，待界面与游戏内验收）
+- [战斗队伍：统一秘境、首领、幽境危战、地脉花的队伍与战斗设置](combat-team.md)（第 2 版，已实施，待界面与游戏内验收）
 - [基础设施统一：WebView2、网络与下载、缓存、临时文件](infrastructure-foundation.md)（第 2 版，已确认，待实施）
 - [JS 脚本自定义 HTML 设置页](js-script-html-settings.md)（第 3 版，已在 `feat/js-html-settings` 分支实现，待界面验收）
 - [悬浮小窗（攻略小窗）](guide-window.md)（第 2 版，已确认，实施中；首版代码已完成，待游戏内验证）

@@ -13,6 +13,7 @@ using System.Collections.Generic;
 using System.Linq;
 using BetterGenshinImpact.Pulonia.Models;
 using BetterGenshinImpact.Pulonia.Services;
+using BetterGenshinImpact.ViewModel.Combat;
 using BetterGenshinImpact.ViewModel.Windows.Pulonia;
 using Newtonsoft.Json.Linq;
 
@@ -51,7 +52,7 @@ public partial class PuloniaTaskPlanDocumentViewModel
             if (sharedSettings is not null) parts.Add(sharedSettings);
             return string.Join(" · ", parts);
         }
-        var keys = new[] { "party_name", "team_name", "team", "fight_team_name", "domain_name", "boss_name", "boss_num", "strategy_name", "combat_script", "country" };
+        var keys = new[] { "party_name", "domain_name", "boss_name", "boss_num", "country" };
         var capability = node.Model.TaskType switch
         {
             "solo.auto_domain" => ResinCapabilities.Domain,
@@ -62,6 +63,8 @@ public partial class PuloniaTaskPlanDocumentViewModel
         };
         var summary = keys.Where(values.ContainsKey).Select(key =>
             $"{PuloniaTaskFieldNames.GetDisplayName(key)}：{DisplayValue(key)}").ToList();
+        if (GetDefinition(node.Model)?.CombatSetupPaths is { Count: > 0 } combatPaths)
+            summary.Add("战斗队伍：" + CombatTeamText.Describe(PuloniaParameterResolver.GetPath(values, combatPaths[0]), CombatTeamId, CombatTeams));
         if (capability is not null)
         {
             // 摘要与卡片共用能力校验；缺失或 null 沿用任务默认值，格式错误仅在预览中提示。
@@ -79,8 +82,6 @@ public partial class PuloniaTaskPlanDocumentViewModel
         if ((capability is not null || node.Model.TaskType == CraftTaskType) && node.IsEffectivelyEnabled
             && EnumerateNodes().Any(other => other.IsLeaf && other.IsEffectivelyEnabled && other.Model.TaskType == ResinPlanTaskType))
             summary.Add("⚠ 与体力计划共用树脂");
-        if (values["fight_config"] is JObject fight && !string.IsNullOrWhiteSpace(fight.Value<string>("StrategyName")))
-            summary.Add("战斗策略：" + fight.Value<string>("StrategyName"));
         if (!string.IsNullOrWhiteSpace(node.Path)) summary.Add("资源：" + node.Path);
         if (sharedSettings is not null) summary.Add(sharedSettings);
         return string.Join(" · ", summary);
@@ -136,9 +137,13 @@ public partial class PuloniaTaskPlanDocumentViewModel
         var maxResin = values.Value<int?>("max_resin") ?? 0;
         var text = maxResin > 0 ? $"体力用量：最多 {maxResin} 点" : "体力用量：全部";
         if (values.Value<bool?>("craft_condensed_first") == true) text += " · 优先合成浓缩";
+        // 秘境阶段可以跟随培养计划或指定秘境，指定时直接显示秘境名
+        var domainName = values.Value<string?>("domain_name") ?? AutoDomainTask.TrainingGuideOption;
+        var domain = domainName == AutoDomainTask.TrainingGuideOption ? "秘境养成"
+            : string.IsNullOrWhiteSpace(domainName) ? "秘境（未选择）" : domainName;
         var enabled = new (string Key, string Name, bool Default)[]
             {
-                ("boss", "首领", false), ("domain", "秘境养成", true), ("stygian", "幽境危战", true), ("ley_line", "地脉花", true)
+                ("boss", "首领", false), ("domain", domain, true), ("stygian", "幽境危战", true), ("ley_line", "地脉花", true)
             }
             .Where(item => values[item.Key] is JObject sub ? sub.Value<bool?>("enabled") ?? item.Default : item.Default)
             .Select(item => item.Name)
