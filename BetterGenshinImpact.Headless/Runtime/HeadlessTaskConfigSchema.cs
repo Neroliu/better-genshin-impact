@@ -96,7 +96,13 @@ public static class HeadlessTaskConfigSchema
         ["ley_line_resin_exhaustion_mode"] = "地脉花树脂耗尽模式",
         ["ley_line_open_mode_count_min"] = "地脉花耗尽模式取较小次数",
 
-        // AutoDomain / AutoBoss / AutoLeyLine / AutoStygian 兼容旧树脂与常规字段
+        // AutoDomain / AutoBoss / AutoLeyLine / AutoStygian / AutoFight 兼容旧战斗与树脂字段
+        ["combat_strategy_path"] = "战斗策略",
+        ["team_name"] = "队伍名称",
+        ["team"] = "队伍",
+        ["fight_team_name"] = "战斗队伍",
+        ["team_names"] = "战斗队伍",
+        ["fight_config"] = "战斗设置",
         ["specify_resin_use"] = "指定树脂使用次数（旧版兼容）",
         ["resin_priority_list"] = "树脂使用优先级（旧版兼容）",
         ["original_resin_use_count"] = "原粹树脂使用次数（旧版兼容）",

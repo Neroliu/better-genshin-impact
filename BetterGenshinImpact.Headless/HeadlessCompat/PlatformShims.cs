@@ -283,9 +283,10 @@ namespace BetterGenshinImpact.Core.Script.Dependence
         public void Dispose() { }
     }
 
-    public sealed class HtmlMask
+    public sealed class HtmlMask : IDisposable
     {
-        public HtmlMask(object? _ = null) { }
+        public HtmlMask(object? _ = null, object? _2 = null) { }
+        public void Dispose() { }
     }
 }
 

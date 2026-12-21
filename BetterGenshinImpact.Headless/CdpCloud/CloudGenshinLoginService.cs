@@ -958,7 +958,7 @@ public sealed class CloudGenshinLoginService
                     if (snapshot is { QrVisible: true, QrExpired: false }
                         && ((!string.IsNullOrEmpty(snapshot.QrSrc)
                              && !string.Equals(snapshot.QrSrc, prevSrc, StringComparison.Ordinal))
-                            || snapshot.QrImgRect is not null))
+                            || (string.IsNullOrEmpty(snapshot.QrSrc) && snapshot.QrImgRect is not null)))
                     {
                         break;
                     }

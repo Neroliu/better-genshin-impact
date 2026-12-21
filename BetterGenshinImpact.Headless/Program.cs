@@ -15,6 +15,8 @@ using BetterGenshinImpact.Core.Recognition.ONNX;
 using BetterGenshinImpact.Core.Script;
 using BetterGenshinImpact.GameTask;
 using BetterGenshinImpact.GameTask.I18n;
+using BetterGenshinImpact.GameTask.ResinPlan;
+using BetterGenshinImpact.GameTask.ResinPlan.Calendar;
 using BetterGenshinImpact.GameTask.Runtime;
 using BetterGenshinImpact.GameTask.SoloTask;
 using BetterGenshinImpact.GameTask.SoloTask.Execution;
@@ -31,6 +33,7 @@ using BetterGenshinImpact.Infrastructure.Temp;
 using BetterGenshinImpact.Pulonia.Executors;
 using BetterGenshinImpact.Pulonia.Services;
 using BetterGenshinImpact.Service;
+using BetterGenshinImpact.Service.AccountRecords;
 using BetterGenshinImpact.Service.ExternalAccess;
 using BetterGenshinImpact.Service.ExternalAccess.Logging;
 using BetterGenshinImpact.Service.ExternalAccess.Mcp;
@@ -249,13 +252,15 @@ services.AddSingleton<NotificationService>();
 services.AddHostedService(sp => sp.GetRequiredService<NotificationService>());
 
 services.AddSingleton<PuloniaTaskStore>();
+services.AddSingleton<InventoryCatalog>();
+services.AddSingleton<InventoryStore>();
+services.AddSingleton<ResinEventCalendarService>();
+services.AddSingleton<ResinPlanClock>();
 services.AddSingleton<IPuloniaInstanceKeyProvider>(sp =>
     PuloniaInstanceKeyProvider.FromContext(sp.GetRequiredService<InstanceBootstrap>().Context));
 services.AddSingleton<IPuloniaAccountService, PuloniaAccountService>();
 services.AddSingleton<PuloniaTaskBuilder>();
-services.AddSingleton<PuloniaCSharpTaskRegistry>();
 services.AddSingleton<PuloniaGameTaskCoordinator>();
-services.AddSingleton<IPuloniaTaskExecutor, PuloniaCSharpTaskExecutor>();
 services.AddSingleton<IPuloniaTaskExecutor, PuloniaShellTaskExecutor>();
 services.AddSingleton<IPuloniaTaskExecutor, PuloniaPathingTaskExecutor>();
 services.AddSingleton<IPuloniaTaskExecutor, PuloniaJavaScriptTaskExecutor>();
@@ -782,6 +787,12 @@ static void RunSelfTest(IServiceProvider sp)
     var disabledProbe = CloudGenshinLoginService.ParseAgreementModalProbe(disabledProbeJson);
     if (!disabledProbe.Found || !disabledProbe.Disabled || CloudGenshinLoginService.ShouldClickAgreementProbe(disabledProbe))
         throw new InvalidOperationException("Disabled agreement probe must not be clickable");
+
+    // 10. Upstream DI compatibility self-checks (InventoryStore / ResinPlan / Pulonia)
+    _ = sp.GetRequiredService<InventoryStore>();
+    _ = sp.GetRequiredService<ResinPlanClock>();
+    _ = sp.GetRequiredService<ResinEventCalendarService>();
+    _ = sp.GetRequiredService<IPuloniaTaskService>();
 
     Console.WriteLine($"SELF-TEST OK: OpenCV={OpenCvSharp.Cv2.GetVersionString()}, ONNX={sessionFactory.Runtime.Engine}, OCR={ocrFactory.ActiveModelName}, LogsPath={Global.LogsPath}");
 }
