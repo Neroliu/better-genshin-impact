@@ -138,15 +138,27 @@ public sealed class CdpClient : IAsyncDisposable
         string expression,
         bool awaitPromise = false,
         CancellationToken ct = default,
-        TimeSpan? timeout = null)
+        TimeSpan? timeout = null,
+        int? contextId = null)
     {
-        var res = await SendAsync("Runtime.evaluate", new
-        {
-            expression,
-            returnByValue = true,
-            awaitPromise,
-            userGesture = true
-        }, ct, timeout).ConfigureAwait(false);
+        object evalParams = contextId.HasValue
+            ? new
+            {
+                expression,
+                contextId = contextId.Value,
+                returnByValue = true,
+                awaitPromise,
+                userGesture = true
+            }
+            : new
+            {
+                expression,
+                returnByValue = true,
+                awaitPromise,
+                userGesture = true
+            };
+
+        var res = await SendAsync("Runtime.evaluate", evalParams, ct, timeout).ConfigureAwait(false);
 
         if (res?["exceptionDetails"] is JsonObject exDetails)
         {

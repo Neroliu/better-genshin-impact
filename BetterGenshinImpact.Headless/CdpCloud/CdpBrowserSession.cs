@@ -444,6 +444,12 @@ public sealed class CdpBrowserSession : IAsyncDisposable
                 try
                 {
                     await RefreshSdkStatusAsync(token).ConfigureAwait(false);
+                    var activeCdp = _cdp;
+                    if (activeCdp is not null && activeCdp.IsConnected)
+                    {
+                        await CloudGenshinLoginService.TryAcceptMainPageAgreementModalAsync(activeCdp, _logger, token)
+                            .ConfigureAwait(false);
+                    }
                 }
                 catch (OperationCanceledException)
                 {

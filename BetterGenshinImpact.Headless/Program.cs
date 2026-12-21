@@ -649,6 +649,140 @@ static void RunSelfTest(IServiceProvider sp)
         try { if (File.Exists(tmpOdPath)) File.Delete(tmpOdPath); } catch { }
     }
 
+    // 8. CloudGenshinLoginService QR iframe parsing, viewport coordinates, data-URL decoding & borderless QR DecodeQrUrl self-checks
+    var sampleFrameTree = System.Text.Json.Nodes.JsonNode.Parse("""
+        {
+          "frameTree": {
+            "frame": { "id": "MAIN_FRAME", "name": "", "url": "https://ys.mihoyo.com/cloud/" },
+            "childFrames": [
+              { "frame": { "id": "OTHER_FRAME", "name": "ads", "url": "https://example.com/widget" } },
+              {
+                "frame": {
+                  "id": "LOGIN_FRAME_42",
+                  "name": "mihoyo-login-platform-iframe",
+                  "url": "https://user.mihoyo.com/login-platform/index.html?theme=ys#/login/captcha"
+                }
+              }
+            ]
+          }
+        }
+        """);
+    if (CloudGenshinLoginService.FindLoginFrameIdFromFrameTree(sampleFrameTree) != "LOGIN_FRAME_42")
+        throw new InvalidOperationException("FindLoginFrameIdFromFrameTree failed to locate mihoyo-login-platform-iframe");
+
+    var urlOnlyFrameTree = System.Text.Json.Nodes.JsonNode.Parse("""
+        {
+          "frameTree": {
+            "frame": { "id": "MAIN", "url": "https://ys.mihoyo.com/cloud/" },
+            "childFrames": [
+              { "frame": { "id": "PASSPORT_99", "name": "", "url": "https://passport.mihoyo.com/login" } }
+            ]
+          }
+        }
+        """);
+    if (CloudGenshinLoginService.FindLoginFrameIdFromFrameTree(urlOnlyFrameTree) != "PASSPORT_99")
+        throw new InvalidOperationException("FindLoginFrameIdFromFrameTree failed on URL-matched login iframe");
+
+    var clickCenter = CloudGenshinLoginService.ComputeViewportClickCenter((0, 0, 1920, 1080), (748, 307, 32, 32));
+    if (clickCenter is null || Math.Abs(clickCenter.Value.X - 764) > 0.01 || Math.Abs(clickCenter.Value.Y - 323) > 0.01)
+        throw new InvalidOperationException($"ComputeViewportClickCenter returned unexpected point: {clickCenter}");
+
+    var clipRect = CloudGenshinLoginService.ComputeViewportClipRect((10, 20, 1920, 1080), (880, 452, 160, 160));
+    if (clipRect is null || Math.Abs(clipRect.Value.X - 890) > 0.01 || Math.Abs(clipRect.Value.Y - 472) > 0.01
+        || Math.Abs(clipRect.Value.Width - 160) > 0.01 || Math.Abs(clipRect.Value.Height - 160) > 0.01)
+        throw new InvalidOperationException($"ComputeViewportClipRect returned unexpected rect: {clipRect}");
+
+    const string testQrPayload = "https://user.mihoyo.com/login-platform/mobile.html?expire=1797831104&tk=selftest#/login/qr";
+    // 37x37 borderless (zero quiet-zone) QR matrix encoding testQrPayload, scaled to 260x260 to mirror live img.qr-loaded
+    const string borderlessQr37B64 =
+        "iVBORw0KGgoAAAANSUhEUgAAACUAAAAlCAAAAADg9X/fAAABXElEQVQ4ETXBgWGEABAEIab/ojenfiCf0TItE6PllTmtNTlDa5rmlMWa0zQtRqzFymItltG0nNFiZbGm0TStNa21WJnTsjyGjExzymettdZaa621vJqfmNaaDM1PHgtrsabls9Zaa61lrbUwGZoWy2SteYRl8ljLylom1lpDc2KyFsuaE5O1JiNntaY5jZa1WHOarKFlOWvIhLUsGjFaI0PTWhNTa1osc5qWM1msrDUNmabRtKbJmtYaTR7LZFkjwjKyTNNitKZRTGuN1jQtZ7IWeYyYV5YzTaM1xHIm8xPWSMsQa5pHQ8s0ah6ZjNaylrWsRSxDExNrrWlaa1mLacQQy2NNZFlrTZbljJYzimmx1sI0YXlN84k5LZO1jIZ8ljMxMVprTTKnoWk0WWuNhizWmkYsk39rsljLxJoWa03LksVaa8LIxJoWMqe1lmV5LUymfBZrWdOIaXn8Afo/ZCm4z5AkAAAAAElFTkSuQmCC";
+    using (var rawQr = OpenCvSharp.Cv2.ImDecode(Convert.FromBase64String(borderlessQr37B64), OpenCvSharp.ImreadModes.Grayscale))
+    using (var scaledQr = new OpenCvSharp.Mat())
+    {
+        OpenCvSharp.Cv2.Resize(rawQr, scaledQr, new OpenCvSharp.Size(260, 260), 0, 0, OpenCvSharp.InterpolationFlags.Nearest);
+        var borderlessQrPng = scaledQr.ImEncode(".png");
+        var dataUrl = "data:image/png;base64," + Convert.ToBase64String(borderlessQrPng);
+        var roundTripBytes = CloudGenshinLoginService.TryDecodeDataUrlImage(dataUrl);
+        if (roundTripBytes is null || roundTripBytes.Length != borderlessQrPng.Length)
+            throw new InvalidOperationException("TryDecodeDataUrlImage failed to decode base64 PNG data URL");
+        if (CloudGenshinLoginService.TryDecodeDataUrlImage("https://user.mihoyo.com/logo.png") is not null)
+            throw new InvalidOperationException("TryDecodeDataUrlImage must ignore non-data URLs");
+        var decodedQr = CloudGenshinLoginService.DecodeQrUrl(roundTripBytes);
+        if (!string.Equals(decodedQr, testQrPayload, StringComparison.Ordinal))
+            throw new InvalidOperationException($"DecodeQrUrl failed on borderless QR PNG: expected '{testQrPayload}', got '{decodedQr}'");
+    }
+
+    // 9. CloudGenshinLoginService agreement modal probe parsing & click eligibility self-checks
+    var mainInvokeJs = CloudGenshinLoginService.BuildInspectAgreementModalInvocation(isLoginIframe: false);
+    var iframeInvokeJs = CloudGenshinLoginService.BuildInspectAgreementModalInvocation(isLoginIframe: true);
+    if (!mainInvokeJs.EndsWith("(false)", StringComparison.Ordinal) || !iframeInvokeJs.EndsWith("(true)", StringComparison.Ordinal)
+        || !mainInvokeJs.Contains("user-agreement-dialog", StringComparison.Ordinal)
+        || !mainInvokeJs.Contains("el-message-box", StringComparison.Ordinal))
+        throw new InvalidOperationException("BuildInspectAgreementModalInvocation self-test failed");
+
+    var emptyProbe = CloudGenshinLoginService.ParseAgreementModalProbe(null);
+    if (emptyProbe.Found || CloudGenshinLoginService.ShouldClickAgreementProbe(emptyProbe))
+        throw new InvalidOperationException("Empty agreement probe must not be clickable");
+
+    var comboProbeJson = System.Text.Json.Nodes.JsonNode.Parse("""
+        {
+          "found": true,
+          "kind": "combo_agreement_dialog",
+          "title": "用户协议和隐私政策提示",
+          "snippet": "感谢您使用本游戏，您使用本游戏前应当阅读并同意《用户协议》、《隐私政策》",
+          "scrolled": false,
+          "checkbox_clicked": false,
+          "button_text": "接受",
+          "button_base_text": "接受",
+          "disabled": false,
+          "countdown": false,
+          "button_rect": { "x": 968, "y": 592, "width": 166, "height": 44 }
+        }
+        """) as System.Text.Json.Nodes.JsonObject;
+    var comboProbe = CloudGenshinLoginService.ParseAgreementModalProbe(comboProbeJson);
+    if (!comboProbe.Found || comboProbe.Kind != "combo_agreement_dialog" || comboProbe.ButtonText != "接受"
+        || !CloudGenshinLoginService.ShouldClickAgreementProbe(comboProbe))
+        throw new InvalidOperationException("Combo agreement probe must be parsed and clickable");
+
+    var countdownProbeJson = System.Text.Json.Nodes.JsonNode.Parse("""
+        {
+          "found": true,
+          "kind": "generic_agreement_dialog",
+          "title": "用户协议更新",
+          "snippet": "请阅读并同意用户协议",
+          "scrolled": true,
+          "checkbox_clicked": true,
+          "button_text": "同意(3s)",
+          "button_base_text": "同意",
+          "disabled": false,
+          "countdown": true,
+          "button_rect": { "x": 900, "y": 600, "width": 140, "height": 40 }
+        }
+        """) as System.Text.Json.Nodes.JsonObject;
+    var countdownProbe = CloudGenshinLoginService.ParseAgreementModalProbe(countdownProbeJson);
+    if (!countdownProbe.Found || !countdownProbe.Countdown || !countdownProbe.Scrolled || !countdownProbe.CheckboxClicked
+        || CloudGenshinLoginService.ShouldClickAgreementProbe(countdownProbe))
+        throw new InvalidOperationException("Countdown agreement probe must not be clickable");
+
+    var disabledProbeJson = System.Text.Json.Nodes.JsonNode.Parse("""
+        {
+          "found": true,
+          "kind": "login_iframe_agreement_dialog",
+          "title": "用户协议和隐私政策",
+          "snippet": "请您阅读并同意《米哈游用户协议》《米哈游隐私政策》",
+          "scrolled": false,
+          "checkbox_clicked": false,
+          "button_text": "同意",
+          "button_base_text": "同意",
+          "disabled": true,
+          "countdown": false,
+          "button_rect": { "x": 300, "y": 240, "width": 100, "height": 36 }
+        }
+        """) as System.Text.Json.Nodes.JsonObject;
+    var disabledProbe = CloudGenshinLoginService.ParseAgreementModalProbe(disabledProbeJson);
+    if (!disabledProbe.Found || !disabledProbe.Disabled || CloudGenshinLoginService.ShouldClickAgreementProbe(disabledProbe))
+        throw new InvalidOperationException("Disabled agreement probe must not be clickable");
+
     Console.WriteLine($"SELF-TEST OK: OpenCV={OpenCvSharp.Cv2.GetVersionString()}, ONNX={sessionFactory.Runtime.Engine}, OCR={ocrFactory.ActiveModelName}, LogsPath={Global.LogsPath}");
 }
 

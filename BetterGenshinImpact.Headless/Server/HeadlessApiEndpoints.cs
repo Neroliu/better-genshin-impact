@@ -557,6 +557,10 @@ public static class HeadlessApiEndpoints
             try
             {
                 var (png, _) = await runtime.DedicatedLoginService.CaptureQrCodeAsync(runtime.DataDir, account_tag ?? "default", true, ct).ConfigureAwait(false);
+                if (png.Length == 0)
+                {
+                    return Results.Json(ApiEnvelope.Fail("未能获取到米游社登录二维码"), statusCode: 404);
+                }
                 ctx.Response.Headers.CacheControl = "no-store";
                 return Results.File(png, "image/png");
             }
@@ -590,9 +594,34 @@ public static class HeadlessApiEndpoints
                 var body = await ReadJsonObjectAsync(req).ConfigureAwait(false);
                 var accountTag = body["account_tag"]?.GetValue<string>() ?? "default";
                 var (png, qrUrl) = await runtime.DedicatedLoginService.CaptureQrCodeAsync(runtime.DataDir, accountTag, true, ct).ConfigureAwait(false);
+                if (png.Length == 0)
+                {
+                    var st = await runtime.DedicatedLoginService.GetStatusAsync(ct).ConfigureAwait(false);
+                    if (st.GetValueOrDefault("logged_in") is true)
+                    {
+                        return Results.Json(ApiEnvelope.Ok(new
+                        {
+                            logged_in = true,
+                            has_qrcode = false,
+                            qrcode_available = false,
+                            qrcode_url = string.Empty,
+                            image_size = 0
+                        }, "账号已登录，无需扫码"));
+                    }
+                    return Results.Json(ApiEnvelope.Fail("未能获取到登录二维码，请稍后重试", new
+                    {
+                        logged_in = false,
+                        has_qrcode = false,
+                        qrcode_available = false,
+                        qrcode_url = string.Empty,
+                        image_size = 0
+                    }));
+                }
                 return Results.Json(ApiEnvelope.Ok(new
                 {
-                    has_qrcode = png.Length > 0,
+                    logged_in = false,
+                    has_qrcode = true,
+                    qrcode_available = true,
                     qrcode_url = qrUrl,
                     image_size = png.Length
                 }, "已获取登录二维码"));
@@ -609,8 +638,43 @@ public static class HeadlessApiEndpoints
             {
                 var body = await ReadJsonObjectAsync(req).ConfigureAwait(false);
                 var accountTag = body["account_tag"]?.GetValue<string>() ?? "default";
-                var (png, qrUrl) = await runtime.DedicatedLoginService.CaptureQrCodeAsync(runtime.DataDir, accountTag, false, ct).ConfigureAwait(false);
-                return Results.Json(ApiEnvelope.Ok(new { has_qrcode = png.Length > 0, qrcode_url = qrUrl }));
+                var (png, qrUrl) = await runtime.DedicatedLoginService.CaptureQrCodeAsync(
+                    runtime.DataDir,
+                    accountTag,
+                    forceSwitchTab: true,
+                    ct,
+                    refreshIfExpired: true).ConfigureAwait(false);
+                if (png.Length == 0)
+                {
+                    var st = await runtime.DedicatedLoginService.GetStatusAsync(ct).ConfigureAwait(false);
+                    if (st.GetValueOrDefault("logged_in") is true)
+                    {
+                        return Results.Json(ApiEnvelope.Ok(new
+                        {
+                            logged_in = true,
+                            has_qrcode = false,
+                            qrcode_available = false,
+                            qrcode_url = string.Empty,
+                            image_size = 0
+                        }, "账号已登录，无需扫码"));
+                    }
+                    return Results.Json(ApiEnvelope.Fail("刷新登录二维码失败，请稍后重试", new
+                    {
+                        logged_in = false,
+                        has_qrcode = false,
+                        qrcode_available = false,
+                        qrcode_url = string.Empty,
+                        image_size = 0
+                    }));
+                }
+                return Results.Json(ApiEnvelope.Ok(new
+                {
+                    logged_in = false,
+                    has_qrcode = true,
+                    qrcode_available = true,
+                    qrcode_url = qrUrl,
+                    image_size = png.Length
+                }, "二维码已刷新"));
             }
             catch (Exception ex)
             {
@@ -621,7 +685,7 @@ public static class HeadlessApiEndpoints
         app.MapGet("/api/cloudgame/login/qrcode/image", async (HttpContext ctx, CancellationToken ct) =>
         {
             var (png, _) = runtime.DedicatedLoginService.GetCachedQrCode();
-            if (png is null)
+            if (png is null || png.Length == 0)
             {
                 try
                 {
@@ -631,6 +695,10 @@ public static class HeadlessApiEndpoints
                 {
                     return Results.Json(ApiEnvelope.Fail(ex.Message), statusCode: 503);
                 }
+            }
+            if (png is null || png.Length == 0)
+            {
+                return Results.Json(ApiEnvelope.Fail("暂无可用登录二维码，请点击刷新二维码"), statusCode: 404);
             }
             ctx.Response.Headers.CacheControl = "no-store";
             return Results.File(png, "image/png");
