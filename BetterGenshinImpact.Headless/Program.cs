@@ -788,7 +788,57 @@ static void RunSelfTest(IServiceProvider sp)
     if (!disabledProbe.Found || !disabledProbe.Disabled || CloudGenshinLoginService.ShouldClickAgreementProbe(disabledProbe))
         throw new InvalidOperationException("Disabled agreement probe must not be clickable");
 
-    // 10. Upstream DI compatibility self-checks (InventoryStore / ResinPlan / Pulonia)
+    // 10. Cloud locale/localStorage bootstrap & cloud overlay dismissal probe self-checks
+    var bootstrapJs = CdpBrowserSession.CloudLocaleAndSettingsBootstrapJs;
+    if (!bootstrapJs.Contains("clgm_web_app_settings_hk4e_cn", StringComparison.Ordinal)
+        || !bootstrapJs.Contains("gameLang: 'zh-CN'", StringComparison.Ordinal)
+        || !bootstrapJs.Contains("showGameMenuSettingGuide: false", StringComparison.Ordinal)
+        || !bootstrapJs.Contains("showGameMenuSettingGuideMigratedFromUseConfig: true", StringComparison.Ordinal)
+        || !bootstrapJs.Contains("clgm_web_app_client_store_config", StringComparison.Ordinal)
+        || !bootstrapJs.Contains("showGameMenuGuide: false", StringComparison.Ordinal))
+        throw new InvalidOperationException("CloudLocaleAndSettingsBootstrapJs self-test failed");
+
+    var overlayJsNoLoading = CloudGenshinLoginService.BuildInspectCloudOverlayInvocation(includeLoadingBtn: false);
+    var overlayJsWithLoading = CloudGenshinLoginService.BuildInspectCloudOverlayInvocation(includeLoadingBtn: true);
+    if (!overlayJsNoLoading.EndsWith("(false)", StringComparison.Ordinal)
+        || !overlayJsWithLoading.EndsWith("(true)", StringComparison.Ordinal)
+        || !overlayJsNoLoading.Contains(".game-menu-setting-guide", StringComparison.Ordinal)
+        || !overlayJsNoLoading.Contains(".game-menu-setting-guide__step-btn", StringComparison.Ordinal)
+        || !overlayJsNoLoading.Contains("guide-close-btn__x", StringComparison.Ordinal))
+        throw new InvalidOperationException("BuildInspectCloudOverlayInvocation self-test failed");
+
+    var emptyOverlay = CloudGenshinLoginService.ParseCloudOverlayProbe(null);
+    if (emptyOverlay.Found || CloudGenshinLoginService.ShouldClickCloudOverlayProbe(emptyOverlay))
+        throw new InvalidOperationException("Empty cloud overlay probe must not be clickable");
+
+    var guideOverlayJson = System.Text.Json.Nodes.JsonNode.Parse("""
+        {
+          "found": true,
+          "kind": "game_menu_setting_guide",
+          "label": "下一步（1/3）",
+          "snippet": "点击此处修改游戏画质 下一步（1/3）",
+          "click_rect": { "x": 180, "y": 420, "width": 120, "height": 36 }
+        }
+        """) as System.Text.Json.Nodes.JsonObject;
+    var guideOverlay = CloudGenshinLoginService.ParseCloudOverlayProbe(guideOverlayJson);
+    if (!guideOverlay.Found || guideOverlay.Kind != "game_menu_setting_guide" || guideOverlay.Label != "下一步（1/3）"
+        || !CloudGenshinLoginService.ShouldClickCloudOverlayProbe(guideOverlay))
+        throw new InvalidOperationException("Sidebar setting guide overlay probe must be parsed and clickable");
+
+    var zeroRectOverlayJson = System.Text.Json.Nodes.JsonNode.Parse("""
+        {
+          "found": true,
+          "kind": "safe_notice_overlay",
+          "label": "我知道了",
+          "snippet": "提示",
+          "click_rect": { "x": 100, "y": 100, "width": 0, "height": 36 }
+        }
+        """) as System.Text.Json.Nodes.JsonObject;
+    var zeroRectOverlay = CloudGenshinLoginService.ParseCloudOverlayProbe(zeroRectOverlayJson);
+    if (!zeroRectOverlay.Found || CloudGenshinLoginService.ShouldClickCloudOverlayProbe(zeroRectOverlay))
+        throw new InvalidOperationException("Zero-width cloud overlay probe must not be clickable");
+
+    // 11. Upstream DI compatibility self-checks (InventoryStore / ResinPlan / Pulonia)
     _ = sp.GetRequiredService<InventoryStore>();
     _ = sp.GetRequiredService<ResinPlanClock>();
     _ = sp.GetRequiredService<ResinEventCalendarService>();

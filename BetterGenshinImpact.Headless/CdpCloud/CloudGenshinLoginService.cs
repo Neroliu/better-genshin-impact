@@ -25,6 +25,188 @@ public sealed class CloudGenshinLoginService
     private string _cachedAccountTag = string.Empty;
     private CloudQuotaInfo? _lastCloudQuota;
     private static readonly SemaphoreSlim AgreementAcceptGate = new(1, 1);
+    private static readonly SemaphoreSlim OverlayDismissGate = new(1, 1);
+
+    public sealed record CloudOverlayProbe(
+        bool Found,
+        string Kind,
+        string Label,
+        string Snippet,
+        (double X, double Y, double Width, double Height)? ClickRect);
+
+    public sealed record CloudOverlayDismissResult(
+        bool Found,
+        int DismissedCount,
+        string LastKind,
+        string LastLabel);
+
+    /// <summary>
+    /// 探测云原神页面可能遮挡识别或阻断进流的安全引导/提示遮罩：
+    /// 1. 进流后的全屏侧边栏引导遮罩（<c>.game-menu-setting-guide</c> / <c>.game-menu-setting-guide__step-btn</c>，1/3→2/3→3/3）；
+    /// 2. 收藏/桌面引导关闭按钮（<c>div.guide-close-btn__x</c> / <c>.guide-card__close-btn</c>）；
+    /// 3. 加载就绪后的手动开始按钮（<c>.game-loading__btn</c>，仅在 <c>includeLoadingBtn=true</c> 时）；
+    /// 4. 仅含「我知道了 / 确定」的安全通知浮层（<c>.home-noti-gift__confirm</c> / <c>.game-noti__button</c>），
+    ///    严格排除付费、充值、退出登录、时长不足、断线报错等危险弹窗。
+    /// </summary>
+    internal const string InspectCloudOverlayJs = """
+        (includeLoadingBtn) => {
+          const visible = el => {
+            if (!el || el.nodeType !== 1) return false;
+            const rects = el.getClientRects();
+            if (!rects || !rects.length) return false;
+            const st = getComputedStyle(el);
+            if (!st || st.visibility === 'hidden' || st.display === 'none' || Number(st.opacity || '1') <= 0) return false;
+            const r = el.getBoundingClientRect();
+            return Boolean(r && r.width >= 2 && r.height >= 2);
+          };
+          const rectOf = el => {
+            if (!el || !visible(el)) return null;
+            const r = el.getBoundingClientRect();
+            if (!r || r.width <= 0 || r.height <= 0) return null;
+            return { x: r.x, y: r.y, width: r.width, height: r.height };
+          };
+          const isOccludedByLoginIframe = rect => {
+            if (!rect) return false;
+            try {
+              const cx = rect.x + rect.width / 2;
+              const cy = rect.y + rect.height / 2;
+              const topEl = document.elementFromPoint(cx, cy);
+              if (!topEl) return false;
+              if (topEl.id === 'mihoyo-login-platform-iframe') return true;
+              if (topEl.tagName === 'IFRAME' && /mihoyo\.com/i.test(topEl.getAttribute('src') || '')) return true;
+              return Boolean(topEl.closest && topEl.closest('#mihoyo-login-platform-iframe'));
+            } catch (_) {
+              return false;
+            }
+          };
+          const normText = el => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+          const hasAny = (text, list) => list.some(kw => text.includes(kw));
+
+          const DANGEROUS_KEYWORDS = [
+            '立即支付', '继续购买', '去充值', '充值', '购买', '支付', '付款',
+            '畅玩卡', '原点', '星云币', '米云币',
+            '退出登录', '注销', '删除账号', '解绑', '重新登录', '账号在另一处',
+            '时长不足', '时长已耗尽', '游戏时间已耗尽',
+            '加载失败', '网络中断', '连接中断', '连接已断开', '安全验证',
+            '是否确认退出游戏', '退出排队', '退出游戏'
+          ];
+
+          // 1. 进流后全屏侧边栏引导遮罩（rgba(0,0,0,.6), z-index:1999, 3步点击关闭）
+          const settingGuides = Array.from(document.querySelectorAll('.game-menu-setting-guide')).filter(visible);
+          if (settingGuides.length) {
+            const guide = settingGuides[0];
+            const stepBtn = Array.from(guide.querySelectorAll('.game-menu-setting-guide__step-btn')).find(visible) || null;
+            const clickEl = stepBtn || guide;
+            const rect = rectOf(clickEl);
+            if (rect && !isOccludedByLoginIframe(rect)) {
+              return {
+                found: true,
+                kind: 'game_menu_setting_guide',
+                label: (stepBtn ? normText(stepBtn) : 'game-menu-setting-guide').slice(0, 80),
+                snippet: normText(guide).slice(0, 160),
+                click_rect: rect
+              };
+            }
+          }
+
+          // 2. 收藏/添加桌面引导关闭按钮
+          const guideClose = Array.from(
+            document.querySelectorAll('div.guide-close-btn__x, .guide-card__close-btn, .guide-close-btn')
+          ).find(visible);
+          if (guideClose) {
+            const rect = rectOf(guideClose);
+            if (rect && !isOccludedByLoginIframe(rect)) {
+              return {
+                found: true,
+                kind: 'guide_close_btn',
+                label: 'guide-close-btn',
+                snippet: normText(guideClose.closest('.clg-collect-guide-popup, .guide-card') || guideClose).slice(0, 160),
+                click_rect: rect
+              };
+            }
+          }
+
+          // 3. 加载完成后需要点击的“开始游戏”按钮（.game-loading__btn）
+          if (includeLoadingBtn) {
+            const loadingBtns = Array.from(
+              document.querySelectorAll('.game-loading .game-loading__btn, button.game-loading__btn, div.game-loading__btn')
+            ).filter(visible);
+            for (const btn of loadingBtns) {
+              const btnText = normText(btn);
+              const container = btn.closest('.game-loading') || btn.parentElement || btn;
+              const containerText = normText(container);
+              if (hasAny(containerText, DANGEROUS_KEYWORDS)) continue;
+              if (btnText === '开始游戏' || btnText === '进入游戏' || btnText === 'Start Game') {
+                const rect = rectOf(btn);
+                if (rect && !isOccludedByLoginIframe(rect)) {
+                  return {
+                    found: true,
+                    kind: 'game_loading_start_btn',
+                    label: btnText,
+                    snippet: containerText.slice(0, 160),
+                    click_rect: rect
+                  };
+                }
+              }
+            }
+          }
+
+          // 4. 安全的“我知道了”通知浮层（绝不误触付费/退出/断线/时长不足弹窗）
+          const SAFE_NOTICE_LABELS = ['我知道了', '知道了', '确定', '确认'];
+          const noticeBtns = Array.from(
+            document.querySelectorAll('.home-noti-gift__confirm, .game-noti__button, .game-noti .ack')
+          ).filter(visible);
+          for (const btn of noticeBtns) {
+            if (btn.closest && btn.closest('.user-agreement-dialog, .user-agreement-refuse-dialog, .user-ugc-bbs-agreement-dialog')) continue;
+            const rawText = normText(btn);
+            const baseText = rawText.replace(/[。！!]+$/g, '').trim();
+            if (!SAFE_NOTICE_LABELS.includes(baseText)) continue;
+            const container = btn.closest('.home-noti-gift, .home-noti-gift-overlay__wrapper, .game-noti, [role="dialog"], .van-dialog') || btn.parentElement || btn;
+            const containerText = normText(container);
+            if (hasAny(containerText, DANGEROUS_KEYWORDS)) continue;
+            const rect = rectOf(btn);
+            if (rect && !isOccludedByLoginIframe(rect)) {
+              return {
+                found: true,
+                kind: 'safe_notice_overlay',
+                label: rawText.slice(0, 80),
+                snippet: containerText.slice(0, 160),
+                click_rect: rect
+              };
+            }
+          }
+
+          return { found: false };
+        }
+        """;
+
+    internal static string BuildInspectCloudOverlayInvocation(bool includeLoadingBtn)
+        => $"({InspectCloudOverlayJs})({(includeLoadingBtn ? "true" : "false")})";
+
+    internal static bool ShouldClickCloudOverlayProbe(CloudOverlayProbe probe)
+        => probe.Found
+           && !string.IsNullOrWhiteSpace(probe.Kind)
+           && probe.ClickRect is { Width: > 0, Height: > 0 };
+
+    internal static CloudOverlayProbe ParseCloudOverlayProbe(JsonObject? obj)
+    {
+        if (obj is null || !(obj["found"]?.GetValue<bool>() ?? false))
+        {
+            return new CloudOverlayProbe(
+                Found: false,
+                Kind: string.Empty,
+                Label: string.Empty,
+                Snippet: string.Empty,
+                ClickRect: null);
+        }
+
+        return new CloudOverlayProbe(
+            Found: true,
+            Kind: obj["kind"]?.GetValue<string>() ?? string.Empty,
+            Label: obj["label"]?.GetValue<string>() ?? string.Empty,
+            Snippet: obj["snippet"]?.GetValue<string>() ?? string.Empty,
+            ClickRect: ParseRect(obj["click_rect"] as JsonObject));
+    }
 
     public sealed record AgreementModalProbe(
         bool Found,
@@ -1314,8 +1496,14 @@ public sealed class CloudGenshinLoginService
             if (st["game_ready"] is true || state == "game_running")
             {
                 await TryAcceptAgreementModalAsync(cdp, ct, includeLoginIframe: false).ConfigureAwait(false);
+                await TryDismissCloudOverlaysAsync(cdp, ct, includeLoadingBtn: false).ConfigureAwait(false);
                 st["clicked"] = lastClicked;
                 return st;
+            }
+
+            if (state == "game_loading")
+            {
+                await TryDismissCloudOverlaysAsync(cdp, ct, includeLoadingBtn: true).ConfigureAwait(false);
             }
 
             var elapsedSinceNavMs = _session.LastNavigatedTickMs != long.MinValue
@@ -1434,6 +1622,103 @@ public sealed class CloudGenshinLoginService
         ILogger logger,
         CancellationToken ct = default)
         => TryAcceptAgreementModalCoreAsync(cdp, logger, ct, includeLoginIframe: false, nonBlocking: true);
+
+    /// <summary>
+    /// 自动探测并清理云原神侧边栏引导全屏遮罩（<c>.game-menu-setting-guide</c> 3 步引导）、
+    /// 收藏引导关闭按钮（<c>div.guide-close-btn__x</c>）、加载就绪开始按钮（<c>.game-loading__btn</c>）
+    /// 及安全的「我知道了」通知浮层，使用真实 CDP 鼠标点击直至遮罩消失（最多 5 步）。
+    /// </summary>
+    public Task<CloudOverlayDismissResult> TryDismissCloudOverlaysAsync(
+        CdpClient cdp,
+        CancellationToken ct = default,
+        bool includeLoadingBtn = false)
+        => TryDismissCloudOverlaysCoreAsync(cdp, _logger, ct, includeLoadingBtn, nonBlocking: false);
+
+    /// <summary>
+    /// 供后台状态轮询使用的非阻塞遮罩清理入口，防止进流后延迟弹出的全屏引导遮罩遮挡 BetterGI 截屏识别。
+    /// </summary>
+    internal static Task<CloudOverlayDismissResult> TryDismissCloudOverlaysBackgroundAsync(
+        CdpClient cdp,
+        ILogger logger,
+        CancellationToken ct = default)
+        => TryDismissCloudOverlaysCoreAsync(cdp, logger, ct, includeLoadingBtn: false, nonBlocking: true);
+
+    private static async Task<CloudOverlayDismissResult> TryDismissCloudOverlaysCoreAsync(
+        CdpClient cdp,
+        ILogger logger,
+        CancellationToken ct,
+        bool includeLoadingBtn,
+        bool nonBlocking)
+    {
+        var empty = new CloudOverlayDismissResult(false, 0, string.Empty, string.Empty);
+        if (cdp is null || !cdp.IsConnected)
+        {
+            return empty;
+        }
+
+        var acquired = nonBlocking
+            ? await OverlayDismissGate.WaitAsync(0, ct).ConfigureAwait(false)
+            : await OverlayDismissGate.WaitAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+        if (!acquired)
+        {
+            return empty;
+        }
+
+        try
+        {
+            const int maxSteps = 5;
+            var js = BuildInspectCloudOverlayInvocation(includeLoadingBtn);
+            var anyFound = false;
+            var dismissedCount = 0;
+            var lastKind = string.Empty;
+            var lastLabel = string.Empty;
+
+            for (var step = 1; step <= maxSteps; step++)
+            {
+                var raw = await cdp.EvaluateJsonAsync(js, false, ct, TimeSpan.FromSeconds(5))
+                    .ConfigureAwait(false) as JsonObject;
+                var probe = ParseCloudOverlayProbe(raw);
+                if (!ShouldClickCloudOverlayProbe(probe))
+                {
+                    break;
+                }
+
+                anyFound = true;
+                var clickPt = ComputeViewportClickCenter(
+                    (0, 0, CdpBrowserSession.TargetWidth, CdpBrowserSession.TargetHeight),
+                    probe.ClickRect!.Value);
+                if (clickPt is null)
+                {
+                    break;
+                }
+
+                await ClickPageAsync(cdp, clickPt.Value.X, clickPt.Value.Y, ct).ConfigureAwait(false);
+                dismissedCount++;
+                lastKind = probe.Kind;
+                lastLabel = probe.Label;
+                logger.LogInformation(
+                    "云原神自动关闭引导/提示遮罩: kind={Kind}, label={Label} (step={Step})",
+                    probe.Kind, probe.Label, step);
+
+                await Task.Delay(220, ct).ConfigureAwait(false);
+            }
+
+            return new CloudOverlayDismissResult(anyFound, dismissedCount, lastKind, lastLabel);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "检测/关闭云原神引导遮罩时发生异常（已跳过）");
+            return empty;
+        }
+        finally
+        {
+            OverlayDismissGate.Release();
+        }
+    }
 
     private static async Task<AgreementAcceptanceResult> TryAcceptAgreementModalCoreAsync(
         CdpClient cdp,

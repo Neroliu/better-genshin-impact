@@ -50,6 +50,56 @@ public sealed class CdpBrowserSession : IAsyncDisposable
     private const int SessionCookiePersistDays = 30;
     private const long CookiePersistThrottleMs = 30_000;
 
+    /// <summary>
+    /// 导航前预注入脚本：
+    /// 1. 强制将浏览器语言锁定为简体中文（<c>zh-CN</c>），防止 Linux 无头容器默认 <c>en-US</c> 导致云原神下发
+    ///    <c>-user_system_language en-US</c> 使游戏进入英文界面从而破坏 BetterGI 中文模板识别；
+    /// 2. 合并强制写入云原神 <c>localStorage</c> 配置（<c>clgm_web_app_settings_hk4e_cn</c> 与
+    ///    <c>clgm_web_app_client_store_config</c>），修复已污染的旧 Profile 并抑制进流后全屏侧边栏引导遮罩
+    ///    （<c>.game-menu-setting-guide</c>）及浮窗新手引导。
+    /// </summary>
+    internal const string CloudLocaleAndSettingsBootstrapJs = """
+        (() => {
+          try {
+            const navProto = typeof Navigator !== 'undefined' ? Navigator.prototype : null;
+            if (navProto) {
+              Object.defineProperty(navProto, 'language', { configurable: true, get: () => 'zh-CN' });
+              Object.defineProperty(navProto, 'languages', { configurable: true, get: () => Object.freeze(['zh-CN', 'zh']) });
+            } else if (typeof navigator !== 'undefined') {
+              Object.defineProperty(navigator, 'language', { configurable: true, get: () => 'zh-CN' });
+              Object.defineProperty(navigator, 'languages', { configurable: true, get: () => Object.freeze(['zh-CN', 'zh']) });
+            }
+          } catch (_) {}
+          try {
+            const host = (typeof location !== 'undefined' && location.hostname) ? String(location.hostname).toLowerCase() : '';
+            if (host === 'mihoyo.com' || host.endsWith('.mihoyo.com')) {
+              const mergeStorage = (key, patch) => {
+                let obj = {};
+                try {
+                  const raw = window.localStorage.getItem(key);
+                  if (raw) {
+                    const parsed = JSON.parse(raw);
+                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) obj = parsed;
+                  }
+                } catch (_) { obj = {}; }
+                Object.assign(obj, patch);
+                window.localStorage.setItem(key, JSON.stringify(obj));
+              };
+              mergeStorage('clgm_web_app_settings_hk4e_cn', {
+                gameLang: 'zh-CN',
+                showGameMenuSettingGuide: false,
+                showGameMenuSettingGuideMigratedFromUseConfig: true
+              });
+              mergeStorage('clgm_web_app_client_store_config', {
+                showGameMenuGuide: false,
+                showMouseStatusGuide: false,
+                showGameStatBar: false
+              });
+            }
+          } catch (_) {}
+        })();
+        """;
+
     private readonly ILogger<CdpBrowserSession> _logger;
     private readonly Func<string?> _cdpUrlResolver;
     private readonly HttpClient _http = new(new HttpClientHandler { UseProxy = false })
@@ -253,6 +303,9 @@ public sealed class CdpBrowserSession : IAsyncDisposable
                     screenHeight = TargetHeight
                 }, ct).ConfigureAwait(false);
 
+                // 强制中文 Locale 与 Accept-Language（防止 Linux 无头 Chromium 回退 en-US 导致云原神英文启动）
+                await ApplyChineseLocaleOverridesAsync(cdp, ct).ConfigureAwait(false);
+
                 // 禁用 Pointer Lock（无头模式下游戏点击画布会请求 Pointer Lock）
                 var ptrLockReg = await cdp.SendAsync("Page.addScriptToEvaluateOnNewDocument", new
                 {
@@ -267,6 +320,16 @@ public sealed class CdpBrowserSession : IAsyncDisposable
                 if (ptrLockReg?["identifier"]?.GetValue<string>() is { Length: > 0 } ptrLockId)
                 {
                     _registeredNewDocScriptIds.Add(ptrLockId);
+                }
+
+                // 导航前注册语言与云原神 localStorage 引导抑制预注入脚本
+                var localeSettingsReg = await cdp.SendAsync("Page.addScriptToEvaluateOnNewDocument", new
+                {
+                    source = CloudLocaleAndSettingsBootstrapJs
+                }, ct).ConfigureAwait(false);
+                if (localeSettingsReg?["identifier"]?.GetValue<string>() is { Length: > 0 } localeSettingsId)
+                {
+                    _registeredNewDocScriptIds.Add(localeSettingsId);
                 }
 
                 if (!IsLoginOnlyPool)
@@ -288,9 +351,23 @@ public sealed class CdpBrowserSession : IAsyncDisposable
                     await cdp.SendAsync("Page.navigate", new { url = CloudGenshinUrl }, ct).ConfigureAwait(false);
                     await WaitForCloudDocumentReadyAsync(cdp, TimeSpan.FromSeconds(6), ct).ConfigureAwait(false);
                 }
-                else if (isOnCloudPage && Interlocked.Read(ref _lastNavigatedTickMs) == long.MinValue)
+                else if (isOnCloudPage)
                 {
-                    Interlocked.Exchange(ref _lastNavigatedTickMs, Environment.TickCount64);
+                    // 已停留在云原神页面时立即补注入语言与 localStorage 引导抑制，确保旧 Profile 立即纠偏
+                    try
+                    {
+                        await cdp.SendAsync("Runtime.evaluate", new { expression = CloudLocaleAndSettingsBootstrapJs, silent = true }, ct)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        _logger.LogDebug(ex, "当前云原神页面即时注入语言与引导配置跳过");
+                    }
+
+                    if (Interlocked.Read(ref _lastNavigatedTickMs) == long.MinValue)
+                    {
+                        Interlocked.Exchange(ref _lastNavigatedTickMs, Environment.TickCount64);
+                    }
                 }
 
                 if (!IsLoginOnlyPool)
@@ -449,6 +526,8 @@ public sealed class CdpBrowserSession : IAsyncDisposable
                     {
                         await CloudGenshinLoginService.TryAcceptMainPageAgreementModalAsync(activeCdp, _logger, token)
                             .ConfigureAwait(false);
+                        await CloudGenshinLoginService.TryDismissCloudOverlaysBackgroundAsync(activeCdp, _logger, token)
+                            .ConfigureAwait(false);
                     }
                 }
                 catch (OperationCanceledException)
@@ -470,6 +549,55 @@ public sealed class CdpBrowserSession : IAsyncDisposable
                 }
             }
         }, CancellationToken.None);
+    }
+
+    private async Task ApplyChineseLocaleOverridesAsync(CdpClient cdp, CancellationToken ct)
+    {
+        try
+        {
+            await cdp.SendAsync("Emulation.setLocaleOverride", new { locale = "zh-CN" }, ct, TimeSpan.FromSeconds(3))
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "CDP Emulation.setLocaleOverride(zh-CN) 跳过");
+        }
+
+        try
+        {
+            string? ua = null;
+            try
+            {
+                ua = (await cdp.EvaluateJsonAsync("navigator.userAgent || ''", false, ct, TimeSpan.FromSeconds(3))
+                    .ConfigureAwait(false))?.GetValue<string>();
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch { }
+
+            if (!string.IsNullOrWhiteSpace(ua))
+            {
+                await cdp.SendAsync("Emulation.setUserAgentOverride", new
+                {
+                    userAgent = ua,
+                    acceptLanguage = "zh-CN,zh;q=0.9"
+                }, ct, TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "CDP Emulation.setUserAgentOverride(acceptLanguage=zh-CN) 跳过");
+        }
     }
 
     private async Task LaunchOwnedChromiumLockedAsync(string dataDir, string accountTag, CancellationToken ct)
@@ -506,6 +634,7 @@ public sealed class CdpBrowserSession : IAsyncDisposable
             "--disable-dev-shm-usage",
             "--autoplay-policy=no-user-gesture-required",
             "--lang=zh-CN",
+            "--accept-lang=zh-CN,zh",
         };
         if (!OperatingSystem.IsWindows())
         {
@@ -524,6 +653,13 @@ public sealed class CdpBrowserSession : IAsyncDisposable
             RedirectStandardError = true,
             CreateNoWindow = true
         };
+        psi.Environment["LANGUAGE"] = "zh_CN:zh";
+        if (string.IsNullOrWhiteSpace(psi.Environment.TryGetValue("LANG", out var curLang) ? curLang : null)
+            || string.Equals(curLang, "C", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(curLang, "POSIX", StringComparison.OrdinalIgnoreCase))
+        {
+            psi.Environment["LANG"] = "zh_CN.UTF-8";
+        }
         foreach (var a in args) psi.ArgumentList.Add(a);
 
         _logger.LogInformation("启动独立无头 Chromium: {Path} (port={Port}, profile={Profile})", browserPath, _ownedCdpPort, profileDir);
@@ -713,6 +849,13 @@ public sealed class CdpBrowserSession : IAsyncDisposable
                 try
                 {
                     await cdpToClose.SendAsync("Emulation.clearDeviceMetricsOverride", null,
+                        CancellationToken.None, TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                }
+                catch { }
+
+                try
+                {
+                    await cdpToClose.SendAsync("Emulation.setLocaleOverride", new { locale = "" },
                         CancellationToken.None, TimeSpan.FromSeconds(2)).ConfigureAwait(false);
                 }
                 catch { }
