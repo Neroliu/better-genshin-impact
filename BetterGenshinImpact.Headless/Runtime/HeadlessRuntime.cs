@@ -13,6 +13,7 @@ using BetterGenshinImpact.GameTask.Runtime;
 using BetterGenshinImpact.GameTask.SoloTask;
 using BetterGenshinImpact.GameTask.SoloTask.Execution;
 using BetterGenshinImpact.Headless.CdpCloud;
+using BetterGenshinImpact.Headless.NativeCloud;
 using BetterGenshinImpact.Headless.Server;
 using BetterGenshinImpact.Pulonia.Models;
 using BetterGenshinImpact.Pulonia.Services;
@@ -100,7 +101,8 @@ public sealed class HeadlessRuntime
         GameRuntimeService gameRuntimeService,
         TaskStopService taskStopService,
         NotificationService notificationService,
-        ILogger<HeadlessRuntime> logger)
+        ILogger<HeadlessRuntime> logger,
+        NativeRuntimeProvider? nativeRuntimeProvider = null)
     {
         DataDir = dataDir;
         SettingsStore = settingsStore;
@@ -111,6 +113,7 @@ public sealed class HeadlessRuntime
         DedicatedLoginService = loginBrowserHolder.LoginService;
         HasDedicatedLoginBrowser = loginBrowserHolder.IsDedicated;
         OperatorService = operatorService;
+        NativeRuntimeProvider = nativeRuntimeProvider;
         _configService = configService;
         _soloRegistry = soloRegistry;
         _soloExecution = soloExecution;
@@ -121,6 +124,10 @@ public sealed class HeadlessRuntime
         _notificationService = notificationService;
         _logger = logger;
         LoginService.QuotaObserved += OnTaskQuotaObserved;
+        if (NativeRuntimeProvider is not null)
+        {
+            NativeRuntimeProvider.QuotaObserved += OnTaskQuotaObserved;
+        }
     }
 
     private void OnTaskQuotaObserved(CloudQuotaInfo quota)
@@ -144,6 +151,7 @@ public sealed class HeadlessRuntime
     public CloudGenshinLoginService DedicatedLoginService { get; }
     public bool HasDedicatedLoginBrowser { get; }
     public RemoteOperatorService OperatorService { get; }
+    public NativeRuntimeProvider? NativeRuntimeProvider { get; }
 
     public object ListTasks()
     {
@@ -310,31 +318,39 @@ public sealed class HeadlessRuntime
         bool notify,
         CancellationToken ct)
     {
+        var useNativeTransport = false;
         try
         {
             _logger.LogInformation("开始执行 BetterGI 无头任务 run_id={RunId}, account={Account}, tasks={Tasks}, plan={Plan}",
                 record.RunId, record.AccountTag, string.Join(",", record.Tasks), record.PlanId ?? "-");
 
-            // 1. 准备对应账号的云原神浏览器会话
-            await BrowserSession.EnsureStartedAsync(DataDir, record.AccountTag, navigateIfNeeded: true, ct)
-                .ConfigureAwait(false);
+            NativeRuntimeProvider?.SetActiveAccountTag(record.AccountTag);
+            useNativeTransport = NativeRuntimeProvider is not null
+                                 && await NativeRuntimeProvider.ShouldUseNativeAsync(ct).ConfigureAwait(false);
 
-            // 1.5 大厅配额预检：若已渲染并确认无畅玩卡且可用时长为 0，立即终止避免挂起
-            if (!BrowserSession.IsGameReady)
+            if (!useNativeTransport)
             {
-                var initStatus = await LoginService.GetStatusAsync(ct).ConfigureAwait(false);
-                if (initStatus.GetValueOrDefault("cloud_quota") is CloudQuotaInfo initQuota && initQuota.Checked)
+                // 1. 准备对应账号的云原神浏览器会话
+                await BrowserSession.EnsureStartedAsync(DataDir, record.AccountTag, navigateIfNeeded: true, ct)
+                    .ConfigureAwait(false);
+
+                // 1.5 大厅配额预检：若已渲染并确认无畅玩卡且可用时长为 0，立即终止避免挂起
+                if (!BrowserSession.IsGameReady)
                 {
-                    lock (_runLock)
+                    var initStatus = await LoginService.GetStatusAsync(ct).ConfigureAwait(false);
+                    if (initStatus.GetValueOrDefault("cloud_quota") is CloudQuotaInfo initQuota && initQuota.Checked)
                     {
-                        record.CloudQuota = initQuota;
-                    }
-                    if (initQuota.Exhausted)
-                    {
-                        throw new HeadlessTaskFailureException(
-                            CloudQuotaInfo.NoPlaytimeErrorCode,
-                            CloudQuotaInfo.NoPlaytimeErrorMessage,
-                            exitCode: CloudQuotaInfo.NoPlaytimeExitCode);
+                        lock (_runLock)
+                        {
+                            record.CloudQuota = initQuota;
+                        }
+                        if (initQuota.Exhausted)
+                        {
+                            throw new HeadlessTaskFailureException(
+                                CloudQuotaInfo.NoPlaytimeErrorCode,
+                                CloudQuotaInfo.NoPlaytimeErrorMessage,
+                                exitCode: CloudQuotaInfo.NoPlaytimeExitCode);
+                        }
                     }
                 }
             }
@@ -486,9 +502,10 @@ public sealed class HeadlessRuntime
                 {
                     if (record.CloudQuota is null || !record.CloudQuota.Exhausted)
                     {
-                        record.CloudQuota = LoginService.LastCloudQuota is { Exhausted: true } lq
-                            ? lq
-                            : CloudQuotaInfo.CreateExhausted(CloudQuotaInfo.NoPlaytimeErrorMessage);
+                        var observedQuota = (NativeRuntimeProvider?.LastCloudQuota is { Exhausted: true } nq ? nq : null)
+                                            ?? (LoginService.LastCloudQuota is { Exhausted: true } lq ? lq : null);
+                        record.CloudQuota = observedQuota
+                            ?? CloudQuotaInfo.CreateExhausted(CloudQuotaInfo.NoPlaytimeErrorMessage);
                     }
                 }
             }
@@ -513,12 +530,24 @@ public sealed class HeadlessRuntime
 
             if (exitBrowserAfter || string.Equals(record.LastResult, "no_playtime", StringComparison.OrdinalIgnoreCase))
             {
-                try
+                if (useNativeTransport && NativeRuntimeProvider is not null)
                 {
-                    await BrowserSession.StopAsync(closeOwnedBrowser: !BrowserSession.IsSharedCdpMode)
-                        .ConfigureAwait(false);
+                    try
+                    {
+                        await NativeRuntimeProvider.CloseActiveSessionAsync(CancellationToken.None)
+                            .ConfigureAwait(false);
+                    }
+                    catch { }
                 }
-                catch { }
+                else
+                {
+                    try
+                    {
+                        await BrowserSession.StopAsync(closeOwnedBrowser: !BrowserSession.IsSharedCdpMode)
+                            .ConfigureAwait(false);
+                    }
+                    catch { }
+                }
             }
 
             if (notify)

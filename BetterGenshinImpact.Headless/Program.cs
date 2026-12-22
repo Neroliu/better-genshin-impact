@@ -21,6 +21,7 @@ using BetterGenshinImpact.GameTask.Runtime;
 using BetterGenshinImpact.GameTask.SoloTask;
 using BetterGenshinImpact.GameTask.SoloTask.Execution;
 using BetterGenshinImpact.Headless.CdpCloud;
+using BetterGenshinImpact.Headless.NativeCloud;
 using BetterGenshinImpact.Headless.Runtime;
 using BetterGenshinImpact.Headless.Server;
 using BetterGenshinImpact.HeadlessCompat;
@@ -230,13 +231,22 @@ services.AddSingleton(sp => new CdpBrowserSession(
 services.AddSingleton<CloudGenshinLoginService>();
 services.AddSingleton<LoginBrowserHolder>();
 services.AddSingleton<RemoteOperatorService>();
-services.AddSingleton<IGameRuntimeProvider>(sp => new CdpRuntimeProvider(
+services.AddSingleton<MihoyoGenshinCloudHttpClient>();
+services.AddSingleton(sp => new CdpRuntimeProvider(
     sp.GetRequiredService<CdpBrowserSession>(),
     sp.GetRequiredService<CloudGenshinLoginService>(),
     sp.GetRequiredService<IMaskWindowDrawingBoard>(),
     sp.GetRequiredService<IMaskWindowMapState>(),
     sp.GetRequiredService<ILogger<CdpRuntimeProvider>>(),
     dataDir));
+services.AddSingleton(sp => new NativeRuntimeProvider(
+    sp.GetRequiredService<CdpRuntimeProvider>(),
+    sp.GetRequiredService<MihoyoGenshinCloudHttpClient>(),
+    sp.GetRequiredService<IMaskWindowDrawingBoard>(),
+    sp.GetRequiredService<IMaskWindowMapState>(),
+    sp.GetRequiredService<ILogger<NativeRuntimeProvider>>(),
+    dataDir));
+services.AddSingleton<IGameRuntimeProvider>(sp => sp.GetRequiredService<NativeRuntimeProvider>());
 services.AddSingleton<GameRuntimeService>();
 
 // 可插拔能力、独立任务与 Pulonia 编排
@@ -297,7 +307,8 @@ services.AddSingleton(sp => new HeadlessRuntime(
     sp.GetRequiredService<GameRuntimeService>(),
     sp.GetRequiredService<TaskStopService>(),
     sp.GetRequiredService<NotificationService>(),
-    sp.GetRequiredService<ILogger<HeadlessRuntime>>()));
+    sp.GetRequiredService<ILogger<HeadlessRuntime>>(),
+    sp.GetRequiredService<NativeRuntimeProvider>()));
 
 services.AddHostedService(sp => new HeadlessScheduler(
     sp.GetRequiredService<HeadlessSettingsStore>(),
@@ -337,8 +348,10 @@ HeadlessApiEndpoints.MapAll(app, headlessRuntime, capabilityService);
 app.Map("/ws/v1/logs", app.Services.GetRequiredService<ExternalLogWebSocketHandler>().HandleAsync);
 app.MapMcp("/mcp");
 
-Log.Information("BetterGI Headless Server 启动监听 http://{Host}:{Port} (dataDir={DataDir}, logsDir={LogsDir}, cdp={CdpMode}, loginCdp={LoginCdpMode})",
+Log.Information("BetterGI Headless Server 启动监听 http://{Host}:{Port} (dataDir={DataDir}, logsDir={LogsDir}, transport={TransportMode}, nativeSidecar={NativeSidecar}, cdp={CdpMode}, loginCdp={LoginCdpMode})",
     host, port, dataDir, effectiveLogDir,
+    NativeRuntimeProvider.ResolveTransportMode(),
+    NativeRuntimeProvider.ResolveSidecarUrl() ?? "disabled",
     CdpBrowserSession.ResolveConfiguredCdpUrl() ?? "standalone",
     CdpBrowserSession.ResolveConfiguredLoginCdpUrl() ?? "shared-with-task");
 
@@ -843,6 +856,177 @@ static void RunSelfTest(IServiceProvider sp)
     _ = sp.GetRequiredService<ResinPlanClock>();
     _ = sp.GetRequiredService<ResinEventCalendarService>();
     _ = sp.GetRequiredService<IPuloniaTaskService>();
+
+    // 12. Native Protocol Mode self-checks (HMAC-SHA256 signing, SdkStartGameParams Protobuf decode, NativeWebInputBridge translation, BGR24 Mat decode, transport mode resolution)
+    var testSignMap = new System.Collections.Generic.Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["open_id"] = "12345678",
+        ["app_id"] = "4",
+        ["combo_token"] = "tok_abc",
+        ["channel_id"] = "1",
+        ["sign"] = "ignored_existing_sign"
+    };
+    var canonicalSign = MihoyoGenshinCloudHttpClient.BuildCanonicalSignString(testSignMap);
+    if (canonicalSign != "app_id=4&channel_id=1&combo_token=tok_abc&open_id=12345678")
+        throw new InvalidOperationException($"MihoyoGenshinCloudHttpClient.BuildCanonicalSignString mismatch: {canonicalSign}");
+
+    var expectedHmac = Convert.ToHexString(System.Security.Cryptography.HMACSHA256.HashData(
+        System.Text.Encoding.UTF8.GetBytes(MihoyoGenshinCloudHttpClient.DefaultAppKey),
+        System.Text.Encoding.UTF8.GetBytes(canonicalSign))).ToLowerInvariant();
+    var computedHmac = MihoyoGenshinCloudHttpClient.SignParameters(testSignMap);
+    if (!string.Equals(computedHmac, expectedHmac, StringComparison.Ordinal) || computedHmac.Length != 64)
+        throw new InvalidOperationException($"MihoyoGenshinCloudHttpClient HMAC-SHA256 mismatch: {computedHmac}");
+
+    var comboHeader = MihoyoGenshinCloudHttpClient.BuildComboTokenHeader("4", "1", "12345678", "tok_abc");
+    var expectedComboHeader = $"ai=4;ci=1;oi=12345678;ct=tok_abc;si={expectedHmac};bi=hk4e_cn";
+    if (!string.Equals(comboHeader, expectedComboHeader, StringComparison.Ordinal))
+        throw new InvalidOperationException($"BuildComboTokenHeader mismatch: {comboHeader}");
+
+    using (var mihoyoClient = new MihoyoGenshinCloudHttpClient())
+    {
+        var dispatchPayload = mihoyoClient.BuildPaasDispatchPayload(new MihoyoDispatchOptions
+        {
+            NodeId = "node-sh-01",
+            RegionIds = new[] { "cn_gf01" }
+        });
+        if (dispatchPayload["lang"]?.GetValue<string>() != "zh-CN"
+            || dispatchPayload["resolution"]?.GetValue<string>() != "1920x1080"
+            || dispatchPayload["codec_type"]?.GetValue<int>() != 1
+            || (dispatchPayload["sign"]?.GetValue<string>() ?? string.Empty).Length != 64)
+            throw new InvalidOperationException($"BuildPaasDispatchPayload self-test failed: {dispatchPayload.ToJsonString()}");
+    }
+
+    var walletPassJson = System.Text.Json.Nodes.JsonNode.Parse("""
+        {"play_card":{"remaining_sec":864000,"short_msg":"剩余10天"},"free_time":{"free_time":15},"coin":{"coin_num":0,"exchange":10}}
+        """) as System.Text.Json.Nodes.JsonObject;
+    var walletPassQuota = MihoyoGenshinCloudHttpClient.ParseWalletToCloudQuota(walletPassJson);
+    if (!walletPassQuota.Checked || walletPassQuota.HasPass != true || walletPassQuota.Exhausted)
+        throw new InvalidOperationException("Mihoyo wallet active-pass quota parse failed");
+    var walletZeroJson = System.Text.Json.Nodes.JsonNode.Parse("""
+        {"play_card":{"remaining_sec":0,"play_card_status":0},"free_time":{"free_time":0},"coin":{"coin_num":0,"exchange":10}}
+        """) as System.Text.Json.Nodes.JsonObject;
+    var walletZeroQuota = MihoyoGenshinCloudHttpClient.ParseWalletToCloudQuota(walletZeroJson);
+    if (!walletZeroQuota.Checked || walletZeroQuota.HasPass != false || !walletZeroQuota.Exhausted)
+        throw new InvalidOperationException("Mihoyo wallet zero-playtime quota parse failed");
+
+    var sampleSdk = new SdkStartGameParams
+    {
+        Sid = "sid-999",
+        CaId = "ca-01",
+        PodId = "pod-sh-42",
+        GameToken = "gt_secret_token",
+        Resolution = "1920x1080",
+        TargetFps = 60,
+        CmdLine = "-user_system_language zh-CN",
+        GameSvrAddr = "10.20.30.40",
+        RtcUdpPort = 20480,
+        GameServerWssUrl = "wss://cg-sig.mihoyo.com:443/ws",
+        BigIsp = 2,
+        GameControlChannelUrl = "wss://cg-ctrl.mihoyo.com:443/ctrl",
+        IsIpv6 = true
+    };
+    sampleSdk.AdditionalGameSvrAddrs.Add("10.20.30.41");
+    var wireBytes = sampleSdk.EncodeProtobuf();
+    // Append unknown fields (varint field 99, fixed64 field 100, fixed32 field 101, length-delimited field 102) to verify graceful skip
+    var wireWithUnknowns = new System.Collections.Generic.List<byte>(wireBytes);
+    wireWithUnknowns.AddRange(new byte[] { 0x98, 0x06, 0x2A }); // field 99 varint = 42
+    wireWithUnknowns.AddRange(new byte[] { 0xA1, 0x06, 1, 2, 3, 4, 5, 6, 7, 8 }); // field 100 fixed64
+    wireWithUnknowns.AddRange(new byte[] { 0xAD, 0x06, 1, 2, 3, 4 }); // field 101 fixed32
+    wireWithUnknowns.AddRange(new byte[] { 0xB2, 0x06, 0x03, (byte)'x', (byte)'y', (byte)'z' }); // field 102 bytes
+    var decodedSdk = SdkStartGameParams.DecodeBase64(Convert.ToBase64String(wireWithUnknowns.ToArray()));
+    if (decodedSdk.Sid != "sid-999"
+        || decodedSdk.PodId != "pod-sh-42"
+        || decodedSdk.GameToken != "gt_secret_token"
+        || decodedSdk.TargetFps != 60
+        || decodedSdk.GameSvrAddr != "10.20.30.40"
+        || decodedSdk.RtcUdpPort != 20480
+        || decodedSdk.GameServerWssUrl != "wss://cg-sig.mihoyo.com:443/ws"
+        || decodedSdk.GameControlChannelUrl != "wss://cg-ctrl.mihoyo.com:443/ctrl"
+        || !decodedSdk.IsIpv6
+        || decodedSdk.AdditionalGameSvrAddrs.Count != 1
+        || decodedSdk.AdditionalGameSvrAddrs[0] != "10.20.30.41")
+        throw new InvalidOperationException("SdkStartGameParams Protobuf wire decode self-test failed");
+
+    using (var testBridge = new NativeWebInputBridge((Func<System.Text.Json.Nodes.JsonObject, System.Threading.CancellationToken, Task>?)null, width: 1920, height: 1080))
+    {
+        var absCmds = testBridge.TranslateInvoke("setAbsPosition", 0.5, 0.25);
+        if (absCmds.Count != 1 || absCmds[0]["op"]?.GetValue<string>() != "mouse_move"
+            || absCmds[0]["x"]?.GetValue<int>() != 960 || absCmds[0]["y"]?.GetValue<int>() != 270)
+            throw new InvalidOperationException("NativeWebInputBridge setAbsPosition translation failed");
+
+        var zeroMove = testBridge.TranslateInvoke("mouseMove", 0, 0);
+        if (zeroMove.Count != 0)
+            throw new InvalidOperationException("NativeWebInputBridge zero mouseMove should not emit redundant rel event");
+
+        var relMove = testBridge.TranslateInvoke("mouseMove", 42.5, -18.0);
+        if (relMove.Count != 1 || relMove[0]["op"]?.GetValue<string>() != "mouse_move_rel"
+            || Math.Abs(relMove[0]["dx"]!.GetValue<double>() - 42.5) > 0.001
+            || Math.Abs(relMove[0]["dy"]!.GetValue<double>() - (-18.0)) > 0.001)
+            throw new InvalidOperationException("NativeWebInputBridge relative mouseMove translation failed");
+
+        var lDown = testBridge.TranslateInvoke("mouseLeftButtonDown");
+        var rDown = testBridge.TranslateInvoke("mouseRightButtonDown");
+        var mUp = testBridge.TranslateInvoke("mouseMiddleButtonUp");
+        var scrollCmds = testBridge.TranslateInvoke("mouseScroll", -240);
+        var scrollUpCmds = testBridge.TranslateInvoke("mouseScroll", 360);
+        var scrollSubCmds = testBridge.TranslateInvoke("mouseScroll", -60);
+        var kDown = testBridge.TranslateInvoke("keyboardKeyDown", "w");
+        var kUp = testBridge.TranslateInvoke("keyboardKeyUp", "KeyW");
+        var kDownHold = testBridge.TranslateInvoke("keyDown", "Escape");
+        var tapCmds = testBridge.TranslateInvoke("tapKey", "KeyF", 50);
+        var relAll = testBridge.TranslateInvoke("releaseAll");
+
+        if (lDown.Count != 1 || lDown[0]["op"]?.GetValue<string>() != "mouse_down" || lDown[0]["button"]?.GetValue<string>() != "left"
+            || rDown.Count != 1 || rDown[0]["op"]?.GetValue<string>() != "mouse_down" || rDown[0]["button"]?.GetValue<string>() != "right"
+            || mUp.Count != 1 || mUp[0]["op"]?.GetValue<string>() != "mouse_up" || mUp[0]["button"]?.GetValue<string>() != "middle"
+            || scrollCmds.Count != 1 || scrollCmds[0]["op"]?.GetValue<string>() != "mouse_wheel" || scrollCmds[0]["delta"]?.GetValue<int>() != -120 || scrollCmds[0]["ticks"]?.GetValue<int>() != 2
+            || scrollUpCmds.Count != 1 || scrollUpCmds[0]["op"]?.GetValue<string>() != "mouse_wheel" || scrollUpCmds[0]["delta"]?.GetValue<int>() != 120 || scrollUpCmds[0]["ticks"]?.GetValue<int>() != 3
+            || scrollSubCmds.Count != 1 || scrollSubCmds[0]["op"]?.GetValue<string>() != "mouse_wheel" || scrollSubCmds[0]["delta"]?.GetValue<int>() != -60 || scrollSubCmds[0]["ticks"]?.GetValue<int>() != 1
+            || kDown.Count != 1 || kDown[0]["op"]?.GetValue<string>() != "key_down" || kDown[0]["key"]?.GetValue<string>() != "w" || kDown[0]["vk"]?.GetValue<int>() != 87
+            || kUp.Count != 1 || kUp[0]["op"]?.GetValue<string>() != "key_up" || kUp[0]["key"]?.GetValue<string>() != "w" || kUp[0]["vk"]?.GetValue<int>() != 87
+            || kDownHold.Count != 1 || kDownHold[0]["key"]?.GetValue<string>() != "escape" || kDownHold[0]["vk"]?.GetValue<int>() != 27
+            || tapCmds.Count != 1 || tapCmds[0]["op"]?.GetValue<string>() != "key_press" || tapCmds[0]["key"]?.GetValue<string>() != "f" || tapCmds[0]["vk"]?.GetValue<int>() != 70 || tapCmds[0]["hold_ms"]?.GetValue<int>() != 50
+            || relAll.Count != 3) // escape key_up + left & right mouse_up
+            throw new InvalidOperationException("NativeWebInputBridge mouse/keyboard/scroll/releaseAll translation failed");
+    }
+
+    var bgrBuf = new byte[16 * 9 * 3];
+    bgrBuf[0] = 11; bgrBuf[1] = 22; bgrBuf[2] = 33;
+    using (var bgrMat = NativeGameCapture.DecodeBgrBytesToMat(bgrBuf, 16, 9, 1920, 1080))
+    {
+        if (bgrMat is null || bgrMat.Empty() || bgrMat.Width != 1920 || bgrMat.Height != 1080 || bgrMat.Type() != OpenCvSharp.MatType.CV_8UC3)
+            throw new InvalidOperationException("NativeGameCapture.DecodeBgrBytesToMat self-test failed");
+    }
+
+    using (var sc = new NativeSidecarClient("http://127.0.0.1:9225/", "tok123"))
+    {
+        var wsUri = sc.BuildAuthenticatedWebSocketUri("/api/sessions/s1/video");
+        if (wsUri.ToString() != "ws://127.0.0.1:9225/api/sessions/s1/video?token=tok123")
+            throw new InvalidOperationException($"NativeSidecarClient WS URI mismatch: {wsUri}");
+    }
+
+    var origBgiMode = Environment.GetEnvironmentVariable("BGI_TRANSPORT_MODE");
+    var origCgmMode = Environment.GetEnvironmentVariable("CGM_TRANSPORT_MODE");
+    try
+    {
+        Environment.SetEnvironmentVariable("BGI_TRANSPORT_MODE", null);
+        Environment.SetEnvironmentVariable("CGM_TRANSPORT_MODE", null);
+        if (NativeRuntimeProvider.ResolveTransportMode() != "browser")
+            throw new InvalidOperationException("Default transport mode must be browser");
+
+        Environment.SetEnvironmentVariable("CGM_TRANSPORT_MODE", "native");
+        if (NativeRuntimeProvider.ResolveTransportMode() != "native")
+            throw new InvalidOperationException("CGM_TRANSPORT_MODE=native must resolve to native");
+
+        Environment.SetEnvironmentVariable("BGI_TRANSPORT_MODE", "browser");
+        if (NativeRuntimeProvider.ResolveTransportMode() != "browser")
+            throw new InvalidOperationException("BGI_TRANSPORT_MODE must override CGM_TRANSPORT_MODE");
+    }
+    finally
+    {
+        Environment.SetEnvironmentVariable("BGI_TRANSPORT_MODE", origBgiMode);
+        Environment.SetEnvironmentVariable("CGM_TRANSPORT_MODE", origCgmMode);
+    }
 
     Console.WriteLine($"SELF-TEST OK: OpenCV={OpenCvSharp.Cv2.GetVersionString()}, ONNX={sessionFactory.Runtime.Engine}, OCR={ocrFactory.ActiveModelName}, LogsPath={Global.LogsPath}");
 }

@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using BetterGenshinImpact.Core.Config;
 using BetterGenshinImpact.Headless.CdpCloud;
+using BetterGenshinImpact.Headless.NativeCloud;
 using BetterGenshinImpact.Headless.Runtime;
 using BetterGenshinImpact.Service.ExternalAccess;
 using Microsoft.AspNetCore.Builder;
@@ -84,7 +85,9 @@ public static class HeadlessApiEndpoints
             browser_connected = runtime.BrowserSession.IsConnected,
             login_browser_connected = runtime.LoginBrowserSession.IsConnected,
             has_dedicated_login_browser = runtime.HasDedicatedLoginBrowser,
-            game_ready = runtime.BrowserSession.IsGameReady,
+            transport_mode = NativeRuntimeProvider.ResolveTransportMode(),
+            native_active = runtime.NativeRuntimeProvider?.HasActiveSession ?? false,
+            game_ready = runtime.BrowserSession.IsGameReady || (runtime.NativeRuntimeProvider?.HasActiveSession ?? false),
             task_running = runtime.GetTaskStatus()["running"]
         })));
 
@@ -110,6 +113,9 @@ public static class HeadlessApiEndpoints
                 dotnet = Environment.Version.ToString(),
                 data_dir = runtime.DataDir,
                 browser_mode = runtime.BrowserSession.IsSharedCdpMode ? "cdp" : "standalone",
+                transport_mode = NativeRuntimeProvider.ResolveTransportMode(),
+                native_sidecar_url = NativeRuntimeProvider.ResolveSidecarUrl() ?? string.Empty,
+                native_active = runtime.NativeRuntimeProvider?.HasActiveSession ?? false,
                 has_dedicated_login_browser = runtime.HasDedicatedLoginBrowser,
                 login_cdp_url = runtime.LoginBrowserSession.ConfiguredCdpUrl ?? string.Empty,
                 cloudgame = cloudStatus,
@@ -343,6 +349,10 @@ public static class HeadlessApiEndpoints
         {
             await runtime.StopActiveTaskAsync().ConfigureAwait(false);
             runtime.LoginService.ClearCache();
+            if (runtime.NativeRuntimeProvider is not null)
+            {
+                await runtime.NativeRuntimeProvider.CloseActiveSessionAsync(ct).ConfigureAwait(false);
+            }
             await runtime.BrowserSession.StopAsync(closeOwnedBrowser: !runtime.BrowserSession.IsSharedCdpMode, ct).ConfigureAwait(false);
             return Results.Json(ApiEnvelope.Ok(new { stopped = true }, "已停止任务并断开浏览器"));
         });
@@ -409,6 +419,16 @@ public static class HeadlessApiEndpoints
             {
                 var fmt = string.Equals(format, "png", StringComparison.OrdinalIgnoreCase) ? "png" : "jpeg";
                 var q = Math.Clamp(quality ?? 85, 10, 100);
+                if (!string.Equals(purpose, "login", StringComparison.OrdinalIgnoreCase)
+                    && runtime.NativeRuntimeProvider?.HasActiveSession == true)
+                {
+                    var nativeBytes = await runtime.NativeRuntimeProvider.CapturePreviewAsync(fmt, q, ct).ConfigureAwait(false);
+                    if (nativeBytes is { Length: > 0 })
+                    {
+                        ctx.Response.Headers.CacheControl = "no-store";
+                        return Results.File(nativeBytes, fmt == "png" ? "image/png" : "image/jpeg");
+                    }
+                }
                 var session = string.Equals(purpose, "login", StringComparison.OrdinalIgnoreCase)
                     ? runtime.LoginBrowserSession
                     : runtime.BrowserSession;
@@ -490,11 +510,19 @@ public static class HeadlessApiEndpoints
             else if (purpose == "task")
             {
                 runtime.LoginService.ClearCache();
+                if (runtime.NativeRuntimeProvider is not null)
+                {
+                    await runtime.NativeRuntimeProvider.CloseActiveSessionAsync(ct).ConfigureAwait(false);
+                }
                 await runtime.BrowserSession.StopAsync(closeOwnedBrowser: !runtime.BrowserSession.IsSharedCdpMode, ct).ConfigureAwait(false);
             }
             else
             {
                 runtime.LoginService.ClearCache();
+                if (runtime.NativeRuntimeProvider is not null)
+                {
+                    await runtime.NativeRuntimeProvider.CloseActiveSessionAsync(ct).ConfigureAwait(false);
+                }
                 await runtime.BrowserSession.StopAsync(closeOwnedBrowser: !runtime.BrowserSession.IsSharedCdpMode, ct).ConfigureAwait(false);
                 if (runtime.HasDedicatedLoginBrowser)
                 {
