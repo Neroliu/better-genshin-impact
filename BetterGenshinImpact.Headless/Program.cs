@@ -894,8 +894,35 @@ static void RunSelfTest(IServiceProvider sp)
         var nodesPayload = MihoyoGenshinCloudHttpClient.BuildGetNodesInfoPayload("hk4e_cn");
         if (nodesPayload["biz_key"]?.GetValue<string>() != "hk4e_cn"
             || nodesPayload["speed_client_type"]?.GetValue<int>() != 7
-            || nodesPayload["node"] is not System.Text.Json.Nodes.JsonArray)
-            throw new InvalidOperationException($"BuildGetNodesInfoPayload mismatch: {nodesPayload.ToJsonString()}");
+            || nodesPayload["node"] is not System.Text.Json.Nodes.JsonValue nodeVal
+            || !nodeVal.TryGetValue<string>(out var nodeStr)
+            || nodeStr != string.Empty)
+            throw new InvalidOperationException($"BuildGetNodesInfoPayload mismatch (node must be empty string): {nodesPayload.ToJsonString()}");
+
+        using (var passportReq = new HttpRequestMessage(HttpMethod.Post, "https://passport-api.mihoyo.com/account/ma-cn-session/web/webVerifyForGame"))
+        {
+            MihoyoGenshinCloudHttpClient.ApplyPassportVerifyHeaders(passportReq, "dev-uuid-1", "fp-1");
+            if (string.Join(",", passportReq.Headers.GetValues("x-rpc-client_type")) != "22"
+                || string.Join(",", passportReq.Headers.GetValues("x-rpc-app_version")) != ""
+                || string.Join(",", passportReq.Headers.GetValues("x-rpc-sdk_version")) != "2.60.0"
+                || string.Join(",", passportReq.Headers.GetValues("x-rpc-app_id")) != MihoyoGenshinCloudHttpClient.DefaultLoginPlatformAppId)
+                throw new InvalidOperationException("ApplyPassportVerifyHeaders mismatch (expected client_type=22, app_version='', sdk_version=2.60.0)");
+        }
+        using (var comboReq = new HttpRequestMessage(HttpMethod.Post, "https://hk4e-sdk.mihoyo.com/hk4e_cn/combo/granter/login/webLogin"))
+        {
+            MihoyoGenshinCloudHttpClient.ApplyComboSdkHeaders(comboReq, "dev-uuid-1", "fp-1", "1");
+            if (string.Join(",", comboReq.Headers.GetValues("x-rpc-client_type")) != "22"
+                || string.Join(",", comboReq.Headers.GetValues("x-rpc-mdk_version")) != MihoyoGenshinCloudHttpClient.DefaultComboMdkVersion)
+                throw new InvalidOperationException("ApplyComboSdkHeaders mismatch (expected client_type=22)");
+        }
+
+        var bestNode = MihoyoGenshinCloudHttpClient.SelectBestNode(new[]
+        {
+            new MihoyoDispatchNode("node-fast", "Fast", new[] { "r1" }, 12.0, new System.Text.Json.Nodes.JsonObject(), Recommend: false),
+            new MihoyoDispatchNode("node-rec", "Rec", new[] { "r2" }, 35.0, new System.Text.Json.Nodes.JsonObject(), Recommend: true)
+        });
+        if (bestNode?.NodeId != "node-rec")
+            throw new InvalidOperationException($"SelectBestNode must prefer Recommend=true before NetValue, got: {bestNode?.NodeId}");
 
         var preVerifyPayload = mihoyoClient.BuildPreDispatchVerifyPayload("hk4e_cn", "node-sh-01", new[] { "cn_gf01" });
         if (preVerifyPayload["node_id"]?.GetValue<string>() != "node-sh-01"
@@ -908,13 +935,19 @@ static void RunSelfTest(IServiceProvider sp)
             NodeId = "node-sh-01",
             RegionIds = new[] { "cn_gf01" }
         });
-        var userDataObj = System.Text.Json.Nodes.JsonNode.Parse(dispatchPayload["user_data"]!.GetValue<string>()) as System.Text.Json.Nodes.JsonObject;
+        var userDataRaw = dispatchPayload["user_data"]!.GetValue<string>();
+        var userDataObj = System.Text.Json.Nodes.JsonNode.Parse(userDataRaw) as System.Text.Json.Nodes.JsonObject;
+        var decodedDi = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(userDataObj?["di"]?.GetValue<string>() ?? string.Empty));
         if (dispatchPayload["lang"] is not null
             || dispatchPayload["resolution"]?.GetValue<string>() != "1920x1080"
             || dispatchPayload["codec_type"]?.GetValue<int>() != 1
             || dispatchPayload["net_state"]?.GetValue<int>() != 4
             || dispatchPayload["queue_type"]?.GetValue<string>() != ""
             || dispatchPayload["using_new_cmd_line"]?.GetValue<bool>() != true
+            || userDataRaw.Contains("\\u002B", StringComparison.OrdinalIgnoreCase)
+            || userDataRaw.Contains("\\u0026", StringComparison.OrdinalIgnoreCase)
+            || !decodedDi.Contains("&deviceModel:Unknown", StringComparison.Ordinal)
+            || decodedDi.Contains("\\u0026", StringComparison.OrdinalIgnoreCase)
             || userDataObj?["dpi"]?.GetValue<int>() != 96
             || string.IsNullOrWhiteSpace(userDataObj?["di"]?.GetValue<string>())
             || (dispatchPayload["sign"]?.GetValue<string>() ?? string.Empty).Length != 64)
@@ -1005,6 +1038,12 @@ static void RunSelfTest(IServiceProvider sp)
     var walletZeroQuota = MihoyoGenshinCloudHttpClient.ParseWalletToCloudQuota(walletZeroJson);
     if (!walletZeroQuota.Checked || walletZeroQuota.HasPass != false || !walletZeroQuota.Exhausted)
         throw new InvalidOperationException("Mihoyo wallet zero-playtime quota parse failed");
+    var walletZeroFreeOnlyJson = System.Text.Json.Nodes.JsonNode.Parse("""
+        {"play_card":{"remaining_sec":0},"free_time":{"free_time":"0"}}
+        """) as System.Text.Json.Nodes.JsonObject;
+    var walletZeroFreeOnly = MihoyoGenshinCloudHttpClient.ParseWalletToCloudQuota(walletZeroFreeOnlyJson);
+    if (!walletZeroFreeOnly.Checked || walletZeroFreeOnly.RemainingMinutes != 0 || !walletZeroFreeOnly.Exhausted)
+        throw new InvalidOperationException($"Mihoyo wallet zero-free/null-coin quota parse failed: rem={walletZeroFreeOnly.RemainingMinutes}");
 
     var sampleSdk = new SdkStartGameParams
     {

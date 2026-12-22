@@ -453,7 +453,8 @@ public sealed record MihoyoDispatchNode(
     string Name,
     IReadOnlyList<string> RegionIds,
     double NetValue,
-    JsonObject Raw);
+    JsonObject Raw,
+    bool Recommend = false);
 
 public sealed record MihoyoDispatchOptions
 {
@@ -526,12 +527,26 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
     public const string DefaultGameBiz = "hk4e_cn";
     public const string DefaultOpBiz = "clgm_cn";
     public const string DefaultClientType = "16";
+    /// <summary>ys web.js mod 26975 <c>r.MK()</c> (<c>CloudWebPC = 22</c>)：用于 passport <c>webVerifyForGame</c> 与 combo-web <c>webLogin</c>/<c>v2/login</c>。</summary>
+    public const string DefaultPassportClientType = "22";
+    public const string DefaultAccountSdkVersion = "2.60.0";
+    /// <summary>ys combo-web.js (<c>combo-web.8c4c099d.js</c>) <c>sdk_version</c>。</summary>
+    public const string DefaultComboMdkVersion = "2.58.1";
     public const string DefaultAppVersion = "7.3.0";
     public const string DefaultCgSdkVersion = "6.2.0.25";
     public const int DefaultTerminalType = 16;
     public const int DefaultSpeedClientType = 7; // Web = 7, Mobile = 8
     public const int DefaultDesktopNetState = 4; // WIFI = 1, NET_4G = 2, UNKNOWN = 4
     public const int DefaultDesktopDpi = 96;
+
+    /// <summary>
+    /// 与浏览器 <c>JSON.stringify</c> 逐字节一致（不转义 <c>+</c>/<c>&amp;</c> 为 <c>\u002B</c>/<c>\u0026</c>）。
+    /// </summary>
+    private static readonly JsonSerializerOptions RelaxedCompactJsonOptions = new()
+    {
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        WriteIndented = false
+    };
 
     private readonly ILogger<MihoyoGenshinCloudHttpClient>? _logger;
     private readonly HttpClient _http;
@@ -725,18 +740,7 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
                 Content = new StringContent("{}", Encoding.UTF8, "application/json")
             };
             verifyReq.Headers.TryAddWithoutValidation("Cookie", BuildJarHeader());
-            verifyReq.Headers.TryAddWithoutValidation("x-rpc-app_id", DefaultLoginPlatformAppId);
-            verifyReq.Headers.TryAddWithoutValidation("x-rpc-app_version", DefaultAppVersion);
-            verifyReq.Headers.TryAddWithoutValidation("x-rpc-game_biz", DefaultGameBiz);
-            verifyReq.Headers.TryAddWithoutValidation("x-rpc-sdk_version", "2.38.0");
-            verifyReq.Headers.TryAddWithoutValidation("x-rpc-client_type", "4");
-            verifyReq.Headers.TryAddWithoutValidation("x-rpc-device_id", deviceId);
-            if (!string.IsNullOrWhiteSpace(deviceFp))
-            {
-                verifyReq.Headers.TryAddWithoutValidation("x-rpc-device_fp", deviceFp);
-            }
-            verifyReq.Headers.TryAddWithoutValidation("Origin", "https://ys.mihoyo.com");
-            verifyReq.Headers.TryAddWithoutValidation("Referer", "https://ys.mihoyo.com/cloud/");
+            ApplyPassportVerifyHeaders(verifyReq, deviceId, deviceFp);
 
             using var verifyResp = await _http.SendAsync(verifyReq, ct).ConfigureAwait(false);
             MergeSetCookies(verifyResp);
@@ -881,7 +885,7 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
             ["uid"] = uid,
             ["token"] = token,
             ["guest"] = false
-        }.ToJsonString();
+        }.ToJsonString(RelaxedCompactJsonOptions);
 
         var signMap = new Dictionary<string, string>(4, StringComparer.Ordinal)
         {
@@ -951,7 +955,23 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
         return merged;
     }
 
-    private static void ApplyComboSdkHeaders(HttpRequestMessage req, string deviceId, string deviceFp, string channelId)
+    public static void ApplyPassportVerifyHeaders(HttpRequestMessage req, string deviceId, string? deviceFp = null)
+    {
+        req.Headers.TryAddWithoutValidation("x-rpc-app_id", DefaultLoginPlatformAppId);
+        req.Headers.TryAddWithoutValidation("x-rpc-app_version", string.Empty);
+        req.Headers.TryAddWithoutValidation("x-rpc-game_biz", DefaultGameBiz);
+        req.Headers.TryAddWithoutValidation("x-rpc-sdk_version", DefaultAccountSdkVersion);
+        req.Headers.TryAddWithoutValidation("x-rpc-client_type", DefaultPassportClientType);
+        req.Headers.TryAddWithoutValidation("x-rpc-device_id", deviceId);
+        if (!string.IsNullOrWhiteSpace(deviceFp))
+        {
+            req.Headers.TryAddWithoutValidation("x-rpc-device_fp", deviceFp);
+        }
+        req.Headers.TryAddWithoutValidation("Origin", "https://ys.mihoyo.com");
+        req.Headers.TryAddWithoutValidation("Referer", "https://ys.mihoyo.com/cloud/");
+    }
+
+    public static void ApplyComboSdkHeaders(HttpRequestMessage req, string deviceId, string? deviceFp, string channelId)
     {
         req.Headers.TryAddWithoutValidation("x-rpc-device_id", deviceId);
         if (!string.IsNullOrWhiteSpace(deviceFp))
@@ -959,10 +979,10 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
             req.Headers.TryAddWithoutValidation("x-rpc-device_fp", deviceFp);
         }
         req.Headers.TryAddWithoutValidation("x-rpc-language", "zh-cn");
-        req.Headers.TryAddWithoutValidation("x-rpc-client_type", DefaultClientType);
+        req.Headers.TryAddWithoutValidation("x-rpc-client_type", DefaultPassportClientType);
         req.Headers.TryAddWithoutValidation("x-rpc-game_biz", DefaultGameBiz);
         req.Headers.TryAddWithoutValidation("x-rpc-channel_id", channelId);
-        req.Headers.TryAddWithoutValidation("x-rpc-mdk_version", "2.58.1");
+        req.Headers.TryAddWithoutValidation("x-rpc-mdk_version", DefaultComboMdkVersion);
         req.Headers.TryAddWithoutValidation("Origin", "https://ys.mihoyo.com");
         req.Headers.TryAddWithoutValidation("Referer", "https://ys.mihoyo.com/cloud/");
     }
@@ -993,13 +1013,26 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
 
     public static JsonObject BuildGetNodesInfoPayload(
         string bizKey = DefaultGameBiz,
-        int speedClientType = DefaultSpeedClientType)
+        int speedClientType = DefaultSpeedClientType,
+        string? node = null)
         => new()
         {
             ["biz_key"] = string.IsNullOrWhiteSpace(bizKey) ? DefaultGameBiz : bizKey.Trim(),
-            ["node"] = new JsonArray(),
+            ["node"] = node ?? string.Empty,
             ["speed_client_type"] = speedClientType > 0 ? speedClientType : DefaultSpeedClientType
         };
+
+    /// <summary>
+    /// 优先选择服务端推荐节点（<c>recommend == true</c>，对齐线上 <c>ys web.js</c> <c>be(e)</c>），其次按 <c>NetValue</c> 升序。
+    /// </summary>
+    public static MihoyoDispatchNode? SelectBestNode(IReadOnlyList<MihoyoDispatchNode>? nodes)
+    {
+        if (nodes is null || nodes.Count == 0) return null;
+        return nodes
+            .OrderByDescending(n => n.Recommend)
+            .ThenBy(n => n.NetValue)
+            .FirstOrDefault();
+    }
 
     public async Task<IReadOnlyList<MihoyoDispatchNode>> GetNodesInfoAsync(
         MihoyoCloudCredentials creds,
@@ -1021,6 +1054,7 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
                 var nodeId = ReadStringProperty(obj, "node_id") ?? ReadStringProperty(obj, "id") ?? string.Empty;
                 var name = ReadStringProperty(obj, "name") ?? ReadStringProperty(obj, "region_name") ?? nodeId;
                 var netVal = ReadDoubleProperty(obj, "net_value") ?? ReadDoubleProperty(obj, "rtt") ?? 0d;
+                var recommend = ReadBoolProperty(obj, "recommend") ?? false;
                 var regionIds = new List<string>();
                 if (obj["region_ids"] is JsonArray rArr)
                 {
@@ -1037,11 +1071,14 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
 
                 if (!string.IsNullOrWhiteSpace(nodeId))
                 {
-                    list.Add(new MihoyoDispatchNode(nodeId, name, regionIds, netVal, obj));
+                    list.Add(new MihoyoDispatchNode(nodeId, name, regionIds, netVal, obj, recommend));
                 }
             }
         }
-        return list.OrderBy(n => n.NetValue).ToList();
+        return list
+            .OrderByDescending(n => n.Recommend)
+            .ThenBy(n => n.NetValue)
+            .ToList();
     }
 
     public JsonObject BuildPreDispatchVerifyPayload(
@@ -1067,7 +1104,7 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
         };
         if (regionsArr.Count > 0)
         {
-            signMap["regions"] = regionsArr.ToJsonString();
+            signMap["regions"] = regionsArr.ToJsonString(RelaxedCompactJsonOptions);
         }
 
         return new JsonObject
@@ -1108,7 +1145,7 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
             ["deviceName"] = "Unknown",
             ["systemVersion"] = "Windows 10",
             ["deviceInfo"] = "operatingSystem:Windows 10&deviceModel:Unknown&processorCount:8&processorType:Unknown&systemMemorySize:8&graphicsDeviceName:Unknown"
-        }.ToJsonString();
+        }.ToJsonString(RelaxedCompactJsonOptions);
         var deviceInfoB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(deviceInfoJson));
 
         var userDataObj = new JsonObject
@@ -1119,7 +1156,7 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
             ["lang"] = lang,
             ["di"] = deviceInfoB64
         };
-        var userDataJson = userDataObj.ToJsonString();
+        var userDataJson = userDataObj.ToJsonString(RelaxedCompactJsonOptions);
         var cmdLine = string.Empty;
 
         var signMap = new Dictionary<string, string>(StringComparer.Ordinal)
@@ -1318,12 +1355,13 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
             try
             {
                 var nodes = await GetNodesInfoAsync(creds, effectiveOpt.BizKey, DefaultSpeedClientType, ct).ConfigureAwait(false);
-                if (nodes.Count > 0)
+                var bestNode = SelectBestNode(nodes);
+                if (bestNode is not null)
                 {
                     effectiveOpt = effectiveOpt with
                     {
-                        NodeId = nodes[0].NodeId,
-                        RegionIds = effectiveOpt.RegionIds.Count > 0 ? effectiveOpt.RegionIds : nodes[0].RegionIds
+                        NodeId = bestNode.NodeId,
+                        RegionIds = effectiveOpt.RegionIds.Count > 0 ? effectiveOpt.RegionIds : bestNode.RegionIds
                     };
                 }
             }
@@ -1475,9 +1513,9 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
 
         int? remainingMinutes = (freeMinutes, paidMinutes) switch
         {
-            (int f, int p) => f + p,
-            (int f, null) when f > 0 => f,
-            (null, int p) when p > 0 => p,
+            (int f, int p) => Math.Max(0, f) + Math.Max(0, p),
+            (int f, null) => Math.Max(0, f),
+            (null, int p) => Math.Max(0, p),
             _ => ReadIntProperty(data, "total_time")
         };
 
@@ -1557,7 +1595,7 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
 
         if (body is not null)
         {
-            var json = body.ToJsonString();
+            var json = body.ToJsonString(RelaxedCompactJsonOptions);
             req.Content = new StringContent(json, Encoding.UTF8, "application/json");
         }
 
@@ -1649,6 +1687,18 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
             if (v.TryGetValue<int>(out var i)) return i;
             if (v.TryGetValue<string>(out var s) && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed))
                 return parsed;
+        }
+        return null;
+    }
+
+    private static bool? ReadBoolProperty(JsonObject? obj, string name)
+    {
+        if (obj is null || !obj.TryGetPropertyValue(name, out var node) || node is null) return null;
+        if (node is JsonValue v)
+        {
+            if (v.TryGetValue<bool>(out var b)) return b;
+            if (v.TryGetValue<int>(out var i)) return i != 0;
+            if (v.TryGetValue<string>(out var s) && bool.TryParse(s, out var parsed)) return parsed;
         }
         return null;
     }
