@@ -37,7 +37,10 @@ public sealed record NativeMihoyoSessionConfig(
     uint RtcUdpPort,
     string ControlChannelUrl,
     JsonObject? ComboLoginResult = null,
-    bool AutoAcceptAgreement = true);
+    bool AutoAcceptAgreement = true,
+    string Aid = "",
+    string SdkVersion = MihoyoGenshinCloudHttpClient.DefaultCgSdkVersion,
+    uint TerminalType = MihoyoGenshinCloudHttpClient.DefaultTerminalType);
 
 public sealed record NativeMihoyoSessionRequest(
     string GameId,
@@ -180,9 +183,7 @@ public sealed class NativeSidecarClient : IDisposable
         }
     }
 
-    public async Task<NativeSessionInfo> CreateMihoyoSessionAsync(
-        NativeMihoyoSessionRequest request,
-        CancellationToken ct = default)
+    public static JsonObject BuildCreateMihoyoSessionPayload(NativeMihoyoSessionRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
         var mihoyoObj = new JsonObject
@@ -191,6 +192,13 @@ public sealed class NativeSidecarClient : IDisposable
             ["game_token"] = request.Mihoyo.GameToken,
             ["sid"] = request.Mihoyo.Sid,
             ["pod_id"] = request.Mihoyo.PodId,
+            ["aid"] = request.Mihoyo.Aid ?? string.Empty,
+            ["sdk_version"] = string.IsNullOrWhiteSpace(request.Mihoyo.SdkVersion)
+                ? MihoyoGenshinCloudHttpClient.DefaultCgSdkVersion
+                : request.Mihoyo.SdkVersion,
+            ["terminal_type"] = request.Mihoyo.TerminalType > 0
+                ? request.Mihoyo.TerminalType
+                : (uint)MihoyoGenshinCloudHttpClient.DefaultTerminalType,
             ["game_svr_addr"] = request.Mihoyo.GameSvrAddr,
             ["rtc_udp_port"] = request.Mihoyo.RtcUdpPort,
             ["control_channel_url"] = request.Mihoyo.ControlChannelUrl,
@@ -198,7 +206,7 @@ public sealed class NativeSidecarClient : IDisposable
             ["auto_accept_agreement"] = request.Mihoyo.AutoAcceptAgreement
         };
 
-        var payload = new JsonObject
+        return new JsonObject
         {
             ["game_id"] = string.IsNullOrWhiteSpace(request.GameId) ? "bgi" : request.GameId,
             ["account_tag"] = string.IsNullOrWhiteSpace(request.AccountTag) ? "default" : request.AccountTag,
@@ -208,6 +216,13 @@ public sealed class NativeSidecarClient : IDisposable
             ["enable_audio"] = request.EnableAudio,
             ["mihoyo"] = mihoyoObj
         };
+    }
+
+    public async Task<NativeSessionInfo> CreateMihoyoSessionAsync(
+        NativeMihoyoSessionRequest request,
+        CancellationToken ct = default)
+    {
+        var payload = BuildCreateMihoyoSessionPayload(request);
 
         var obj = await SendJsonAsync(HttpMethod.Post, "/api/sessions", payload, ct).ConfigureAwait(false);
         var sessionId = obj["session_id"]?.GetValue<string>() ?? string.Empty;

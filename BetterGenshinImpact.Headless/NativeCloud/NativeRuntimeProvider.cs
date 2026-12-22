@@ -161,16 +161,41 @@ public sealed class NativeRuntimeProvider : IGameRuntimeProvider, IAsyncDisposab
             }
 
             var creds = MihoyoCloudCredentials.LoadEffective(_dataDir, accountTag);
+            var bootstrappedFromCookies = false;
             if (!creds.IsComplete)
             {
+                var cookieCreds = await _mihoyoClient
+                    .TryBootstrapFromChromiumCookiesAsync(_dataDir, accountTag, creds, ct)
+                    .ConfigureAwait(false);
+                if (cookieCreds is { IsComplete: true })
+                {
+                    creds = cookieCreds;
+                    bootstrappedFromCookies = true;
+                }
+            }
+
+            if (!creds.IsComplete)
+            {
+                var fallbackToBrowser = string.Equals(
+                    Environment.GetEnvironmentVariable("BGI_NATIVE_FALLBACK_ON_AUTH_MISSING"),
+                    "true",
+                    StringComparison.OrdinalIgnoreCase);
+                if (fallbackToBrowser)
+                {
+                    _logger.LogWarning(
+                        "原生协议模式未找到有效凭据且未从 Chromium Cookies 引导成功 (account={Account})，按 BGI_NATIVE_FALLBACK_ON_AUTH_MISSING=true 回退到浏览器模式",
+                        accountTag);
+                    return await _cdpProvider.AcquireAsync(ct).ConfigureAwait(false);
+                }
+
                 throw new HeadlessTaskFailureException(
                     "LOGIN_REQUIRED",
-                    "LOGIN_REQUIRED: 原生协议模式缺少有效的米哈游云原神凭据 (open_id/combo_token)，请先完成登录",
+                    "LOGIN_REQUIRED: 原生协议模式缺少有效的米哈游云原神凭据 (open_id/combo_token)，且无法从浏览器 Cookies 换取，请先完成登录",
                     exitCode: 21);
             }
 
-            _logger.LogInformation("正在通过原生协议模式启动云原神会话 (account={Account}, sidecar={Sidecar})",
-                accountTag, sidecarUrl);
+            _logger.LogInformation("正在通过原生协议模式启动云原神会话 (account={Account}, sidecar={Sidecar}, source={Source})",
+                accountTag, sidecarUrl, bootstrappedFromCookies ? "chromium_cookies" : "persisted_or_env");
 
             var dispatchOpt = new MihoyoDispatchOptions
             {
@@ -182,16 +207,43 @@ public sealed class NativeRuntimeProvider : IGameRuntimeProvider, IAsyncDisposab
                 CodecType = 1
             };
 
-            var sdkParams = await _mihoyoClient.DispatchAndWaitAsync(
-                creds,
-                dispatchOpt,
-                waitTimeoutSec: 180,
-                onQuotaObserved: q =>
+            SdkStartGameParams sdkParams;
+            try
+            {
+                sdkParams = await _mihoyoClient.DispatchAndWaitAsync(
+                    creds,
+                    dispatchOpt,
+                    waitTimeoutSec: 180,
+                    onQuotaObserved: q =>
+                    {
+                        _lastCloudQuota = q;
+                        QuotaObserved?.Invoke(q);
+                    },
+                    ct: ct).ConfigureAwait(false);
+            }
+            catch (HeadlessTaskFailureException ex) when (ex.ErrorCode == "LOGIN_REQUIRED" && !bootstrappedFromCookies)
+            {
+                // 若磁盘/环境变量缓存的 combo_token 已失效，尝试从 Chromium Cookies 自动刷新一次
+                _logger.LogInformation("缓存的云原神 combo_token 已失效，尝试通过 Chromium Cookies 自动刷新");
+                var refreshed = await _mihoyoClient
+                    .TryBootstrapFromChromiumCookiesAsync(_dataDir, accountTag, creds, ct)
+                    .ConfigureAwait(false);
+                if (refreshed is not { IsComplete: true })
                 {
-                    _lastCloudQuota = q;
-                    QuotaObserved?.Invoke(q);
-                },
-                ct: ct).ConfigureAwait(false);
+                    throw;
+                }
+                creds = refreshed;
+                sdkParams = await _mihoyoClient.DispatchAndWaitAsync(
+                    creds,
+                    dispatchOpt,
+                    waitTimeoutSec: 180,
+                    onQuotaObserved: q =>
+                    {
+                        _lastCloudQuota = q;
+                        QuotaObserved?.Invoke(q);
+                    },
+                    ct: ct).ConfigureAwait(false);
+            }
 
             var sidecar = new NativeSidecarClient(sidecarUrl, sidecarToken, _logger);
             string? sessionId = null;
@@ -208,8 +260,11 @@ public sealed class NativeRuntimeProvider : IGameRuntimeProvider, IAsyncDisposab
                         GameSvrAddr: sdkParams.GameSvrAddr,
                         RtcUdpPort: sdkParams.RtcUdpPort,
                         ControlChannelUrl: sdkParams.GameControlChannelUrl,
-                        ComboLoginResult: creds.ComboLoginResult,
-                        AutoAcceptAgreement: true),
+                        ComboLoginResult: creds.BuildEffectiveComboLoginResult(),
+                        AutoAcceptAgreement: true,
+                        Aid: creds.ResolveAid(),
+                        SdkVersion: MihoyoGenshinCloudHttpClient.DefaultCgSdkVersion,
+                        TerminalType: MihoyoGenshinCloudHttpClient.DefaultTerminalType),
                     Width: CdpBrowserSession.TargetWidth,
                     Height: CdpBrowserSession.TargetHeight,
                     EnableAudio: false);

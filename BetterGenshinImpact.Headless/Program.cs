@@ -857,7 +857,7 @@ static void RunSelfTest(IServiceProvider sp)
     _ = sp.GetRequiredService<ResinEventCalendarService>();
     _ = sp.GetRequiredService<IPuloniaTaskService>();
 
-    // 12. Native Protocol Mode self-checks (HMAC-SHA256 signing, SdkStartGameParams Protobuf decode, NativeWebInputBridge translation, BGR24 Mat decode, transport mode resolution)
+    // 12. Native Protocol Mode self-checks (HMAC-SHA256 signing, combo_token app_key vs dispatcher appKey, Chromium v10 cookie decrypt, SdkStartGameParams Protobuf decode, NativeWebInputBridge translation, BGR24 Mat decode, transport mode resolution)
     var testSignMap = new System.Collections.Generic.Dictionary<string, string>(StringComparer.Ordinal)
     {
         ["open_id"] = "12345678",
@@ -870,30 +870,127 @@ static void RunSelfTest(IServiceProvider sp)
     if (canonicalSign != "app_id=4&channel_id=1&combo_token=tok_abc&open_id=12345678")
         throw new InvalidOperationException($"MihoyoGenshinCloudHttpClient.BuildCanonicalSignString mismatch: {canonicalSign}");
 
-    var expectedHmac = Convert.ToHexString(System.Security.Cryptography.HMACSHA256.HashData(
+    var expectedDispatchHmac = Convert.ToHexString(System.Security.Cryptography.HMACSHA256.HashData(
         System.Text.Encoding.UTF8.GetBytes(MihoyoGenshinCloudHttpClient.DefaultAppKey),
         System.Text.Encoding.UTF8.GetBytes(canonicalSign))).ToLowerInvariant();
     var computedHmac = MihoyoGenshinCloudHttpClient.SignParameters(testSignMap);
-    if (!string.Equals(computedHmac, expectedHmac, StringComparison.Ordinal) || computedHmac.Length != 64)
+    if (!string.Equals(computedHmac, expectedDispatchHmac, StringComparison.Ordinal) || computedHmac.Length != 64)
         throw new InvalidOperationException($"MihoyoGenshinCloudHttpClient HMAC-SHA256 mismatch: {computedHmac}");
 
+    var expectedComboHmac = Convert.ToHexString(System.Security.Cryptography.HMACSHA256.HashData(
+        System.Text.Encoding.UTF8.GetBytes(MihoyoGenshinCloudHttpClient.DefaultComboAppKey),
+        System.Text.Encoding.UTF8.GetBytes(canonicalSign))).ToLowerInvariant();
     var comboHeader = MihoyoGenshinCloudHttpClient.BuildComboTokenHeader("4", "1", "12345678", "tok_abc");
-    var expectedComboHeader = $"ai=4;ci=1;oi=12345678;ct=tok_abc;si={expectedHmac};bi=hk4e_cn";
+    var expectedComboHeader = $"ai=4;ci=1;oi=12345678;ct=tok_abc;si={expectedComboHmac};bi=hk4e_cn";
     if (!string.Equals(comboHeader, expectedComboHeader, StringComparison.Ordinal))
-        throw new InvalidOperationException($"BuildComboTokenHeader mismatch: {comboHeader}");
+        throw new InvalidOperationException($"BuildComboTokenHeader mismatch (must sign with combo app_key): {comboHeader}");
 
     using (var mihoyoClient = new MihoyoGenshinCloudHttpClient())
     {
+        var statusPayload = MihoyoGenshinCloudHttpClient.BuildStatusCheckPayload("hk4e_cn");
+        if (statusPayload["biz_key"]?.GetValue<string>() != "hk4e_cn")
+            throw new InvalidOperationException("BuildStatusCheckPayload missing biz_key");
+
+        var nodesPayload = MihoyoGenshinCloudHttpClient.BuildGetNodesInfoPayload("hk4e_cn");
+        if (nodesPayload["biz_key"]?.GetValue<string>() != "hk4e_cn"
+            || nodesPayload["speed_client_type"]?.GetValue<int>() != 7
+            || nodesPayload["node"] is not System.Text.Json.Nodes.JsonArray)
+            throw new InvalidOperationException($"BuildGetNodesInfoPayload mismatch: {nodesPayload.ToJsonString()}");
+
+        var preVerifyPayload = mihoyoClient.BuildPreDispatchVerifyPayload("hk4e_cn", "node-sh-01", new[] { "cn_gf01" });
+        if (preVerifyPayload["node_id"]?.GetValue<string>() != "node-sh-01"
+            || preVerifyPayload["regions"] is not System.Text.Json.Nodes.JsonArray preRegions || preRegions.Count != 1
+            || (preVerifyPayload["sign"]?.GetValue<string>() ?? string.Empty).Length != 64)
+            throw new InvalidOperationException($"BuildPreDispatchVerifyPayload mismatch: {preVerifyPayload.ToJsonString()}");
+
         var dispatchPayload = mihoyoClient.BuildPaasDispatchPayload(new MihoyoDispatchOptions
         {
             NodeId = "node-sh-01",
             RegionIds = new[] { "cn_gf01" }
         });
-        if (dispatchPayload["lang"]?.GetValue<string>() != "zh-CN"
+        var userDataObj = System.Text.Json.Nodes.JsonNode.Parse(dispatchPayload["user_data"]!.GetValue<string>()) as System.Text.Json.Nodes.JsonObject;
+        if (dispatchPayload["lang"] is not null
             || dispatchPayload["resolution"]?.GetValue<string>() != "1920x1080"
             || dispatchPayload["codec_type"]?.GetValue<int>() != 1
+            || dispatchPayload["net_state"]?.GetValue<int>() != 4
+            || dispatchPayload["queue_type"]?.GetValue<string>() != ""
+            || dispatchPayload["using_new_cmd_line"]?.GetValue<bool>() != true
+            || userDataObj?["dpi"]?.GetValue<int>() != 96
+            || string.IsNullOrWhiteSpace(userDataObj?["di"]?.GetValue<string>())
             || (dispatchPayload["sign"]?.GetValue<string>() ?? string.Empty).Length != 64)
             throw new InvalidOperationException($"BuildPaasDispatchPayload self-test failed: {dispatchPayload.ToJsonString()}");
+
+        var sessionPayload = NativeSidecarClient.BuildCreateMihoyoSessionPayload(new NativeMihoyoSessionRequest(
+            GameId: "bgi",
+            AccountTag: "default",
+            Mihoyo: new NativeMihoyoSessionConfig(
+                WsUrl: "wss://cg-sig.mihoyo.com:443/ws",
+                GameToken: "gt_tok",
+                Sid: "sid-1",
+                PodId: "pod-1",
+                GameSvrAddr: "10.0.0.1",
+                RtcUdpPort: 20480,
+                ControlChannelUrl: "wss://cg-ctrl.mihoyo.com/ctrl",
+                ComboLoginResult: new System.Text.Json.Nodes.JsonObject { ["open_id"] = "12345678", ["combo_token"] = "tok_abc" },
+                AutoAcceptAgreement: true,
+                Aid: "12345678",
+                SdkVersion: MihoyoGenshinCloudHttpClient.DefaultCgSdkVersion,
+                TerminalType: MihoyoGenshinCloudHttpClient.DefaultTerminalType)));
+        var mihoyoNode = sessionPayload["mihoyo"] as System.Text.Json.Nodes.JsonObject;
+        if (mihoyoNode?["aid"]?.GetValue<string>() != "12345678"
+            || mihoyoNode?["sdk_version"]?.GetValue<string>() != "6.2.0.25"
+            || mihoyoNode?["terminal_type"]?.GetValue<uint>() != 16)
+            throw new InvalidOperationException($"BuildCreateMihoyoSessionPayload self-test failed: {sessionPayload.ToJsonString()}");
+    }
+
+    // Chromium v10 AES-128-CBC ("peanuts") + Chromium 130+ SHA256(host_key) prefix decryption self-check
+    {
+        var peanutsKey = System.Security.Cryptography.Rfc2898DeriveBytes.Pbkdf2(
+            System.Text.Encoding.UTF8.GetBytes("peanuts"),
+            System.Text.Encoding.UTF8.GetBytes("saltysalt"),
+            1,
+            System.Security.Cryptography.HashAlgorithmName.SHA1,
+            16);
+        var iv = Enumerable.Repeat((byte)' ', 16).ToArray();
+        using var aes = System.Security.Cryptography.Aes.Create();
+        aes.KeySize = 128;
+        aes.Mode = System.Security.Cryptography.CipherMode.CBC;
+        aes.Padding = System.Security.Cryptography.PaddingMode.PKCS7;
+        aes.Key = peanutsKey;
+        aes.IV = iv;
+
+        // Legacy v10
+        byte[] encLegacy;
+        using (var enc = aes.CreateEncryptor())
+        {
+            var pt = System.Text.Encoding.UTF8.GetBytes("cookie_val_legacy");
+            var ctBytes = enc.TransformFinalBlock(pt, 0, pt.Length);
+            encLegacy = new byte[3 + ctBytes.Length];
+            encLegacy[0] = (byte)'v'; encLegacy[1] = (byte)'1'; encLegacy[2] = (byte)'0';
+            Buffer.BlockCopy(ctBytes, 0, encLegacy, 3, ctBytes.Length);
+        }
+        if (ChromiumCookieReader.DecryptChromiumCookieValue(encLegacy, ".mihoyo.com") != "cookie_val_legacy")
+            throw new InvalidOperationException("ChromiumCookieReader legacy v10 decrypt self-test failed");
+
+        // Chromium 130+ v10 with 32-byte SHA256(host_key) prefix
+        byte[] encM130;
+        using (var enc = aes.CreateEncryptor())
+        {
+            var hostHash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(".mihoyo.com"));
+            var pt = System.Text.Encoding.UTF8.GetBytes("cookie_val_m130");
+            var combined = new byte[hostHash.Length + pt.Length];
+            Buffer.BlockCopy(hostHash, 0, combined, 0, hostHash.Length);
+            Buffer.BlockCopy(pt, 0, combined, hostHash.Length, pt.Length);
+            var ctBytes = enc.TransformFinalBlock(combined, 0, combined.Length);
+            encM130 = new byte[3 + ctBytes.Length];
+            encM130[0] = (byte)'v'; encM130[1] = (byte)'1'; encM130[2] = (byte)'0';
+            Buffer.BlockCopy(ctBytes, 0, encM130, 3, ctBytes.Length);
+        }
+        if (ChromiumCookieReader.DecryptChromiumCookieValue(encM130, ".mihoyo.com") != "cookie_val_m130")
+            throw new InvalidOperationException("ChromiumCookieReader M130+ v10 decrypt self-test failed");
+
+        if (ChromiumCookieReader.DecryptChromiumCookieValue(Array.Empty<byte>(), ".mihoyo.com", "plain_val") != "plain_val")
+            throw new InvalidOperationException("ChromiumCookieReader plaintext fallback self-test failed");
     }
 
     var walletPassJson = System.Text.Json.Nodes.JsonNode.Parse("""

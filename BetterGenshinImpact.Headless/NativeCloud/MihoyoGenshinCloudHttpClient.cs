@@ -32,6 +32,9 @@ public sealed class MihoyoCloudCredentials
     [JsonPropertyName("open_id")]
     public string OpenId { get; set; } = string.Empty;
 
+    [JsonPropertyName("aid")]
+    public string Aid { get; set; } = string.Empty;
+
     [JsonPropertyName("combo_token")]
     public string ComboToken { get; set; } = string.Empty;
 
@@ -67,6 +70,25 @@ public sealed class MihoyoCloudCredentials
             DeviceId = Guid.NewGuid().ToString("D");
         }
         return DeviceId;
+    }
+
+    public string ResolveAid()
+    {
+        if (!string.IsNullOrWhiteSpace(Aid)) return Aid.Trim();
+        var fromLogin = ComboLoginResult?["aid"]?.ToString();
+        if (!string.IsNullOrWhiteSpace(fromLogin)) return fromLogin.Trim();
+        return OpenId.Trim();
+    }
+
+    public JsonObject BuildEffectiveComboLoginResult()
+    {
+        var obj = ComboLoginResult?.DeepClone() as JsonObject ?? new JsonObject();
+        if (obj["app_id"] is null && !string.IsNullOrWhiteSpace(AppId)) obj["app_id"] = AppId;
+        if (obj["channel_id"] is null && !string.IsNullOrWhiteSpace(ChannelId)) obj["channel_id"] = ChannelId;
+        if (obj["open_id"] is null && !string.IsNullOrWhiteSpace(OpenId)) obj["open_id"] = OpenId;
+        if (obj["combo_token"] is null && !string.IsNullOrWhiteSpace(ComboToken)) obj["combo_token"] = ComboToken;
+        if (obj["device_id"] is null && !string.IsNullOrWhiteSpace(DeviceId)) obj["device_id"] = DeviceId;
+        return obj;
     }
 
     public static string GetCredentialFilePath(string dataDir, string accountTag)
@@ -114,6 +136,8 @@ public sealed class MihoyoCloudCredentials
 
         var envOpenId = Environment.GetEnvironmentVariable("BGI_MIHOYO_OPEN_ID")
                         ?? Environment.GetEnvironmentVariable("CGM_MIHOYO_OPEN_ID");
+        var envAid = Environment.GetEnvironmentVariable("BGI_MIHOYO_AID")
+                     ?? Environment.GetEnvironmentVariable("CGM_MIHOYO_AID");
         var envComboToken = Environment.GetEnvironmentVariable("BGI_MIHOYO_COMBO_TOKEN")
                             ?? Environment.GetEnvironmentVariable("CGM_MIHOYO_COMBO_TOKEN");
         var envAppId = Environment.GetEnvironmentVariable("BGI_MIHOYO_APP_ID");
@@ -123,6 +147,7 @@ public sealed class MihoyoCloudCredentials
         var envLoginJson = Environment.GetEnvironmentVariable("BGI_MIHOYO_COMBO_LOGIN_JSON");
 
         if (!string.IsNullOrWhiteSpace(envOpenId)) creds.OpenId = envOpenId.Trim();
+        if (!string.IsNullOrWhiteSpace(envAid)) creds.Aid = envAid.Trim();
         if (!string.IsNullOrWhiteSpace(envComboToken)) creds.ComboToken = envComboToken.Trim();
         if (!string.IsNullOrWhiteSpace(envAppId)) creds.AppId = envAppId.Trim();
         if (!string.IsNullOrWhiteSpace(envChannelId)) creds.ChannelId = envChannelId.Trim();
@@ -138,6 +163,8 @@ public sealed class MihoyoCloudCredentials
                     creds.ComboLoginResult = loginObj;
                     if (string.IsNullOrWhiteSpace(creds.OpenId))
                         creds.OpenId = loginObj["open_id"]?.GetValue<string>() ?? string.Empty;
+                    if (string.IsNullOrWhiteSpace(creds.Aid))
+                        creds.Aid = loginObj["aid"]?.ToString() ?? string.Empty;
                     if (string.IsNullOrWhiteSpace(creds.ComboToken))
                         creds.ComboToken = loginObj["combo_token"]?.GetValue<string>() ?? string.Empty;
                     if (loginObj["app_id"]?.ToString() is { Length: > 0 } aid)
@@ -441,7 +468,7 @@ public sealed record MihoyoDispatchOptions
     public int BitRate { get; init; } = 5_120_000;
     public string NodeId { get; init; } = string.Empty;
     public IReadOnlyList<string> RegionIds { get; init; } = Array.Empty<string>();
-    public int QueueType { get; init; }
+    public string QueueType { get; init; } = string.Empty;
     public bool QueueSwitch { get; init; }
 }
 
@@ -487,25 +514,42 @@ public sealed class MihoyoApiException : Exception
 public sealed class MihoyoGenshinCloudHttpClient : IDisposable
 {
     public const string DefaultApiBaseUrl = "https://api-cloudgame.mihoyo.com/hk4e_cg_cn";
+    public const string DefaultPassportApiBaseUrl = "https://passport-api.mihoyo.com";
+    public const string DefaultSdkApiBaseUrl = "https://hk4e-sdk.mihoyo.com/hk4e_cn";
+    public const string DefaultLoginPlatformAppId = "c76ync6mutq8";
+    /// <summary>ys web.js <c>appEnv.appKey</c>：仅用于 dispatcher 接口（preDispatchVerify/paasDispatch/ticket/leaveQueue）签名。</summary>
     public const string DefaultAppKey = "7511caf05a67bb7ca33b1970ce6222a8";
+    /// <summary>ys combo-web.js <c>app_key</c>：用于 <c>x-rpc-combo_token</c> 与 <c>combo/granter/login/v2/login</c> 签名。</summary>
+    public const string DefaultComboAppKey = "d0d3a7342df2026a70f650b907800111";
     public const string DefaultAppId = "4";
     public const string DefaultChannelId = "1";
     public const string DefaultGameBiz = "hk4e_cn";
     public const string DefaultOpBiz = "clgm_cn";
     public const string DefaultClientType = "16";
     public const string DefaultAppVersion = "7.3.0";
+    public const string DefaultCgSdkVersion = "6.2.0.25";
+    public const int DefaultTerminalType = 16;
+    public const int DefaultSpeedClientType = 7; // Web = 7, Mobile = 8
+    public const int DefaultDesktopNetState = 4; // WIFI = 1, NET_4G = 2, UNKNOWN = 4
+    public const int DefaultDesktopDpi = 96;
 
     private readonly ILogger<MihoyoGenshinCloudHttpClient>? _logger;
     private readonly HttpClient _http;
     private readonly bool _ownsHttpClient;
     private readonly string _baseUrl;
+    private readonly string _passportBaseUrl;
+    private readonly string _sdkBaseUrl;
     private readonly string _appKey;
+    private readonly string _comboAppKey;
 
     public MihoyoGenshinCloudHttpClient(
         ILogger<MihoyoGenshinCloudHttpClient>? logger = null,
         HttpClient? httpClient = null,
         string? baseUrl = null,
-        string? appKey = null)
+        string? appKey = null,
+        string? comboAppKey = null,
+        string? passportBaseUrl = null,
+        string? sdkBaseUrl = null)
     {
         _logger = logger;
         if (httpClient is not null)
@@ -523,7 +567,10 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
         }
 
         _baseUrl = string.IsNullOrWhiteSpace(baseUrl) ? DefaultApiBaseUrl : baseUrl.Trim().TrimEnd('/');
+        _passportBaseUrl = string.IsNullOrWhiteSpace(passportBaseUrl) ? DefaultPassportApiBaseUrl : passportBaseUrl.Trim().TrimEnd('/');
+        _sdkBaseUrl = string.IsNullOrWhiteSpace(sdkBaseUrl) ? DefaultSdkApiBaseUrl : sdkBaseUrl.Trim().TrimEnd('/');
         _appKey = string.IsNullOrWhiteSpace(appKey) ? DefaultAppKey : appKey.Trim();
+        _comboAppKey = string.IsNullOrWhiteSpace(comboAppKey) ? DefaultComboAppKey : comboAppKey.Trim();
     }
 
     /// <summary>
@@ -565,7 +612,7 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
 
     /// <summary>
     /// 构造 <c>x-rpc-combo_token</c> 鉴权头：
-    /// <c>ai={app_id};ci={channel_id};oi={open_id};ct={combo_token};si={hmac};bi={gameBiz}</c>。
+    /// <c>ai={app_id};ci={channel_id};oi={open_id};ct={combo_token};si={hmac};bi={gameBiz}</c>（使用 combo-web <c>app_key</c> 签名）。
     /// </summary>
     public static string BuildComboTokenHeader(
         string appId,
@@ -573,7 +620,7 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
         string openId,
         string comboToken,
         string gameBiz = DefaultGameBiz,
-        string appKey = DefaultAppKey)
+        string appKey = DefaultComboAppKey)
     {
         var signParams = new Dictionary<string, string>(4, StringComparer.Ordinal)
         {
@@ -586,7 +633,7 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
         return $"ai={signParams["app_id"]};ci={signParams["channel_id"]};oi={signParams["open_id"]};ct={signParams["combo_token"]};si={si};bi={gameBiz}";
     }
 
-    public static string BuildComboTokenHeader(MihoyoCloudCredentials creds, string appKey = DefaultAppKey)
+    public static string BuildComboTokenHeader(MihoyoCloudCredentials creds, string appKey = DefaultComboAppKey)
     {
         ArgumentNullException.ThrowIfNull(creds);
         return BuildComboTokenHeader(
@@ -598,6 +645,328 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
             appKey);
     }
 
+    /// <summary>
+    /// 从既有 Chromium 浏览器登录态（<c>Default/Cookies</c> 中 <c>.mihoyo.com</c> Cookie）引导换取内存态 <c>combo_login_result</c>：
+    /// 1) <c>POST passport-api.mihoyo.com/account/ma-cn-session/web/webVerifyForGame</c> 校验并刷新通行证会话；
+    /// 2) 优先 <c>POST hk4e-sdk.mihoyo.com/hk4e_cn/combo/granter/login/webLogin</c>（对齐线上 <c>combo-web</c>），
+    ///    若返回无 <c>combo_token</c> 且 step1 含 <c>(aid/uid, token)</c>，则自动回退到 <c>combo/granter/login/v2/login</c>（使用 <c>DefaultComboAppKey</c> 签名）。
+    /// </summary>
+    public async Task<MihoyoCloudCredentials?> TryBootstrapFromChromiumCookiesAsync(
+        string dataDir,
+        string accountTag,
+        MihoyoCloudCredentials? seedCreds = null,
+        CancellationToken ct = default)
+    {
+        var snapshot = ChromiumCookieReader.TryReadMihoyoCookiesForAccount(dataDir, accountTag, _logger);
+        if (snapshot is null || !snapshot.HasCookies)
+        {
+            _logger?.LogDebug("未在账号 {Account} 的 Chromium Profile 中找到 .mihoyo.com Cookies", accountTag);
+            return null;
+        }
+
+        _logger?.LogInformation("已从 Chromium Profile 读取 {Count} 条 .mihoyo.com Cookies ({Path})，尝试换取原生 combo_token",
+            snapshot.Cookies.Count, snapshot.SourceDbPath);
+        return await BootstrapFromCookiesAsync(snapshot, seedCreds, ct).ConfigureAwait(false);
+    }
+
+    public async Task<MihoyoCloudCredentials?> BootstrapFromCookiesAsync(
+        ChromiumMihoyoCookieSnapshot snapshot,
+        MihoyoCloudCredentials? seedCreds = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (!snapshot.HasCookies) return null;
+
+        var deviceId = !string.IsNullOrWhiteSpace(snapshot.DeviceId)
+            ? snapshot.DeviceId.Trim()
+            : (!string.IsNullOrWhiteSpace(seedCreds?.DeviceId) ? seedCreds.DeviceId.Trim() : Guid.NewGuid().ToString("D"));
+        var deviceFp = !string.IsNullOrWhiteSpace(snapshot.DeviceFp)
+            ? snapshot.DeviceFp.Trim()
+            : (seedCreds?.DeviceFp?.Trim() ?? string.Empty);
+        var appId = !string.IsNullOrWhiteSpace(seedCreds?.AppId) ? seedCreds.AppId.Trim() : DefaultAppId;
+        var channelId = !string.IsNullOrWhiteSpace(seedCreds?.ChannelId) ? seedCreds.ChannelId.Trim() : DefaultChannelId;
+
+        var cookieJar = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var c in snapshot.Cookies)
+        {
+            if (!string.IsNullOrWhiteSpace(c.Name))
+            {
+                cookieJar[c.Name] = c.Value;
+            }
+        }
+
+        string BuildJarHeader() => string.Join("; ", cookieJar.Select(kv => $"{kv.Key}={kv.Value}"));
+
+        void MergeSetCookies(HttpResponseMessage resp)
+        {
+            if (!resp.Headers.TryGetValues("Set-Cookie", out var setCookies)) return;
+            foreach (var raw in setCookies)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                var firstPart = raw.Split(';', 2)[0];
+                var eq = firstPart.IndexOf('=');
+                if (eq <= 0) continue;
+                var name = firstPart[..eq].Trim();
+                var val = firstPart[(eq + 1)..].Trim();
+                if (!string.IsNullOrEmpty(name))
+                {
+                    cookieJar[name] = val;
+                }
+            }
+        }
+
+        // Step 1: POST passport-api.mihoyo.com/account/ma-cn-session/web/webVerifyForGame
+        var verifiedAid = string.Empty;
+        var verifiedToken = string.Empty;
+        try
+        {
+            using var verifyReq = new HttpRequestMessage(HttpMethod.Post, $"{_passportBaseUrl}/account/ma-cn-session/web/webVerifyForGame")
+            {
+                Content = new StringContent("{}", Encoding.UTF8, "application/json")
+            };
+            verifyReq.Headers.TryAddWithoutValidation("Cookie", BuildJarHeader());
+            verifyReq.Headers.TryAddWithoutValidation("x-rpc-app_id", DefaultLoginPlatformAppId);
+            verifyReq.Headers.TryAddWithoutValidation("x-rpc-app_version", DefaultAppVersion);
+            verifyReq.Headers.TryAddWithoutValidation("x-rpc-game_biz", DefaultGameBiz);
+            verifyReq.Headers.TryAddWithoutValidation("x-rpc-sdk_version", "2.38.0");
+            verifyReq.Headers.TryAddWithoutValidation("x-rpc-client_type", "4");
+            verifyReq.Headers.TryAddWithoutValidation("x-rpc-device_id", deviceId);
+            if (!string.IsNullOrWhiteSpace(deviceFp))
+            {
+                verifyReq.Headers.TryAddWithoutValidation("x-rpc-device_fp", deviceFp);
+            }
+            verifyReq.Headers.TryAddWithoutValidation("Origin", "https://ys.mihoyo.com");
+            verifyReq.Headers.TryAddWithoutValidation("Referer", "https://ys.mihoyo.com/cloud/");
+
+            using var verifyResp = await _http.SendAsync(verifyReq, ct).ConfigureAwait(false);
+            MergeSetCookies(verifyResp);
+            var verifyBody = await verifyResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (verifyResp.IsSuccessStatusCode && JsonNode.Parse(verifyBody) is JsonObject verifyRoot)
+            {
+                var retcode = ReadIntProperty(verifyRoot, "retcode") ?? -1;
+                if (retcode == 0 && verifyRoot["data"] is JsonObject verifyData)
+                {
+                    var userInfo = verifyData["user_info"] as JsonObject;
+                    var tokenObj = verifyData["token"] as JsonObject;
+                    verifiedAid = ReadStringProperty(userInfo, "aid")
+                                  ?? ReadStringProperty(userInfo, "uid")
+                                  ?? ReadStringProperty(verifyData, "aid")
+                                  ?? string.Empty;
+                    verifiedToken = ReadStringProperty(tokenObj, "token")
+                                    ?? ReadStringProperty(verifyData, "game_token")
+                                    ?? ReadStringProperty(verifyData, "token")
+                                    ?? string.Empty;
+                }
+                else
+                {
+                    _logger?.LogWarning("webVerifyForGame 返回 retcode={Retcode}: {Msg}",
+                        retcode, ReadStringProperty(verifyRoot, "message") ?? string.Empty);
+                    return null;
+                }
+            }
+            else
+            {
+                _logger?.LogWarning("webVerifyForGame HTTP {Code} 失败", (int)verifyResp.StatusCode);
+                return null;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger?.LogWarning(ex, "webVerifyForGame 调用异常，无法从 Chromium Cookies 换取原生凭据");
+            return null;
+        }
+
+        // Step 2a: 优先调用 combo/granter/login/webLogin（对齐线上 combo-web Wn()）
+        JsonObject? comboData = null;
+        try
+        {
+            var webLoginBody = new JsonObject
+            {
+                ["app_id"] = int.TryParse(appId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var appIdNum) ? appIdNum : 4,
+                ["channel_id"] = int.TryParse(channelId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var chIdNum) ? chIdNum : 1
+            };
+            using var wlReq = new HttpRequestMessage(HttpMethod.Post, $"{_sdkBaseUrl}/combo/granter/login/webLogin")
+            {
+                Content = new StringContent(webLoginBody.ToJsonString(), Encoding.UTF8, "application/json")
+            };
+            wlReq.Headers.TryAddWithoutValidation("Cookie", BuildJarHeader());
+            ApplyComboSdkHeaders(wlReq, deviceId, deviceFp, channelId);
+
+            using var wlResp = await _http.SendAsync(wlReq, ct).ConfigureAwait(false);
+            var wlText = await wlResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (wlResp.IsSuccessStatusCode && JsonNode.Parse(wlText) is JsonObject wlRoot
+                && (ReadIntProperty(wlRoot, "retcode") ?? -1) == 0
+                && wlRoot["data"] is JsonObject wlData
+                && !string.IsNullOrWhiteSpace(ReadStringProperty(wlData, "combo_token")))
+            {
+                comboData = wlData;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger?.LogDebug(ex, "combo/granter/login/webLogin 失败，准备尝试 v2/login 回退");
+        }
+
+        // Step 2b: 回退调用 combo/granter/login/v2/login（使用 DefaultComboAppKey 签名）
+        if (comboData is null && !string.IsNullOrWhiteSpace(verifiedAid) && !string.IsNullOrWhiteSpace(verifiedToken))
+        {
+            try
+            {
+                var payload = BuildComboV2LoginPayload(appId, channelId, verifiedAid, verifiedToken, deviceId, _comboAppKey);
+                using var v2Req = new HttpRequestMessage(HttpMethod.Post, $"{_sdkBaseUrl}/combo/granter/login/v2/login")
+                {
+                    Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json")
+                };
+                v2Req.Headers.TryAddWithoutValidation("Cookie", BuildJarHeader());
+                ApplyComboSdkHeaders(v2Req, deviceId, deviceFp, channelId);
+
+                using var v2Resp = await _http.SendAsync(v2Req, ct).ConfigureAwait(false);
+                var v2Text = await v2Resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                if (v2Resp.IsSuccessStatusCode && JsonNode.Parse(v2Text) is JsonObject v2Root
+                    && (ReadIntProperty(v2Root, "retcode") ?? -1) == 0
+                    && v2Root["data"] is JsonObject v2Data
+                    && !string.IsNullOrWhiteSpace(ReadStringProperty(v2Data, "combo_token")))
+                {
+                    comboData = v2Data;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger?.LogWarning(ex, "combo/granter/login/v2/login 回退调用失败");
+            }
+        }
+
+        if (comboData is null)
+        {
+            return null;
+        }
+
+        var openId = ReadStringProperty(comboData, "open_id") ?? verifiedAid;
+        var comboToken = ReadStringProperty(comboData, "combo_token") ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(openId) || string.IsNullOrWhiteSpace(comboToken))
+        {
+            return null;
+        }
+
+        // 构造对齐线上 combo-web `_createComboLoginSuccResult` 的 combo_login_result
+        var loginResult = BuildComboLoginResultObject(comboData, appId, channelId, openId, comboToken, deviceId, verifiedAid);
+
+        return new MihoyoCloudCredentials
+        {
+            AppId = appId,
+            ChannelId = channelId,
+            OpenId = openId,
+            Aid = string.IsNullOrWhiteSpace(verifiedAid) ? openId : verifiedAid,
+            ComboToken = comboToken,
+            GameBiz = seedCreds?.GameBiz is { Length: > 0 } gb ? gb : DefaultGameBiz,
+            OpBiz = seedCreds?.OpBiz is { Length: > 0 } ob ? ob : DefaultOpBiz,
+            ClientType = seedCreds?.ClientType is { Length: > 0 } ctStr ? ctStr : DefaultClientType,
+            AppVersion = seedCreds?.AppVersion is { Length: > 0 } av ? av : DefaultAppVersion,
+            DeviceId = deviceId,
+            DeviceFp = deviceFp,
+            ComboLoginResult = loginResult
+        };
+    }
+
+    public static JsonObject BuildComboV2LoginPayload(
+        string appId,
+        string channelId,
+        string uid,
+        string token,
+        string deviceId,
+        string comboAppKey = DefaultComboAppKey)
+    {
+        var dataJson = new JsonObject
+        {
+            ["uid"] = uid,
+            ["token"] = token,
+            ["guest"] = false
+        }.ToJsonString();
+
+        var signMap = new Dictionary<string, string>(4, StringComparer.Ordinal)
+        {
+            ["app_id"] = appId,
+            ["channel_id"] = channelId,
+            ["data"] = dataJson,
+            ["device"] = deviceId
+        };
+        var sign = SignParameters(signMap, comboAppKey);
+
+        return new JsonObject
+        {
+            ["app_id"] = int.TryParse(appId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var aid) ? aid : 4,
+            ["channel_id"] = int.TryParse(channelId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var cid) ? cid : 1,
+            ["data"] = dataJson,
+            ["device"] = deviceId,
+            ["sign"] = sign
+        };
+    }
+
+    private static JsonObject BuildComboLoginResultObject(
+        JsonObject comboData,
+        string appId,
+        string channelId,
+        string openId,
+        string comboToken,
+        string deviceId,
+        string verifiedAid)
+    {
+        var merged = new JsonObject
+        {
+            ["device_id"] = deviceId,
+            ["app_id"] = appId,
+            ["channel_id"] = channelId,
+            ["open_id"] = openId,
+            ["combo_token"] = comboToken
+        };
+        if (!string.IsNullOrWhiteSpace(verifiedAid))
+        {
+            merged["aid"] = verifiedAid;
+        }
+
+        foreach (var kv in comboData)
+        {
+            if (kv.Key is "heartbeat" or "fatigue_remind") continue;
+            merged[kv.Key] = kv.Value?.DeepClone();
+        }
+
+        if (ReadStringProperty(comboData, "data") is { Length: > 0 } innerDataStr)
+        {
+            try
+            {
+                if (JsonNode.Parse(innerDataStr) is JsonObject innerObj)
+                {
+                    foreach (var kv in innerObj)
+                    {
+                        merged[kv.Key] = kv.Value?.DeepClone();
+                    }
+                }
+            }
+            catch
+            {
+                // Keep raw data field when inner JSON is not an object
+            }
+        }
+
+        return merged;
+    }
+
+    private static void ApplyComboSdkHeaders(HttpRequestMessage req, string deviceId, string deviceFp, string channelId)
+    {
+        req.Headers.TryAddWithoutValidation("x-rpc-device_id", deviceId);
+        if (!string.IsNullOrWhiteSpace(deviceFp))
+        {
+            req.Headers.TryAddWithoutValidation("x-rpc-device_fp", deviceFp);
+        }
+        req.Headers.TryAddWithoutValidation("x-rpc-language", "zh-cn");
+        req.Headers.TryAddWithoutValidation("x-rpc-client_type", DefaultClientType);
+        req.Headers.TryAddWithoutValidation("x-rpc-game_biz", DefaultGameBiz);
+        req.Headers.TryAddWithoutValidation("x-rpc-channel_id", channelId);
+        req.Headers.TryAddWithoutValidation("x-rpc-mdk_version", "2.58.1");
+        req.Headers.TryAddWithoutValidation("Origin", "https://ys.mihoyo.com");
+        req.Headers.TryAddWithoutValidation("Referer", "https://ys.mihoyo.com/cloud/");
+    }
+
     public Task<JsonObject> LoginAsync(MihoyoCloudCredentials creds, CancellationToken ct = default)
         => SendJsonAsync(HttpMethod.Post, "/gamer/api/login", creds, new JsonObject(), ct);
 
@@ -607,15 +976,43 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
         return ParseWalletResult(data);
     }
 
-    public Task<JsonObject> StatusCheckAsync(MihoyoCloudCredentials creds, CancellationToken ct = default)
-        => SendJsonAsync(HttpMethod.Post, "/dispatcher/api/statusCheck", creds, new JsonObject(), ct);
+    public static JsonObject BuildStatusCheckPayload(string bizKey = DefaultGameBiz)
+        => new()
+        {
+            ["biz_key"] = string.IsNullOrWhiteSpace(bizKey) ? DefaultGameBiz : bizKey.Trim()
+        };
 
-    public async Task<IReadOnlyList<MihoyoDispatchNode>> GetNodesInfoAsync(MihoyoCloudCredentials creds, CancellationToken ct = default)
+    public Task<JsonObject> StatusCheckAsync(
+        MihoyoCloudCredentials creds,
+        string? bizKey = null,
+        CancellationToken ct = default)
     {
-        var data = await SendJsonAsync(HttpMethod.Post, "/dispatcher/api/getNodesInfo", creds, new JsonObject(), ct)
+        var effectiveBiz = string.IsNullOrWhiteSpace(bizKey) ? creds.GameBiz : bizKey;
+        return SendJsonAsync(HttpMethod.Post, "/dispatcher/api/statusCheck", creds, BuildStatusCheckPayload(effectiveBiz), ct);
+    }
+
+    public static JsonObject BuildGetNodesInfoPayload(
+        string bizKey = DefaultGameBiz,
+        int speedClientType = DefaultSpeedClientType)
+        => new()
+        {
+            ["biz_key"] = string.IsNullOrWhiteSpace(bizKey) ? DefaultGameBiz : bizKey.Trim(),
+            ["node"] = new JsonArray(),
+            ["speed_client_type"] = speedClientType > 0 ? speedClientType : DefaultSpeedClientType
+        };
+
+    public async Task<IReadOnlyList<MihoyoDispatchNode>> GetNodesInfoAsync(
+        MihoyoCloudCredentials creds,
+        string? bizKey = null,
+        int speedClientType = DefaultSpeedClientType,
+        CancellationToken ct = default)
+    {
+        var effectiveBiz = string.IsNullOrWhiteSpace(bizKey) ? creds.GameBiz : bizKey;
+        var payload = BuildGetNodesInfoPayload(effectiveBiz, speedClientType);
+        var data = await SendJsonAsync(HttpMethod.Post, "/dispatcher/api/getNodesInfo", creds, payload, ct)
             .ConfigureAwait(false);
         var list = new List<MihoyoDispatchNode>();
-        var nodesArr = data["node_list"] as JsonArray ?? data["nodes"] as JsonArray ?? data["list"] as JsonArray;
+        var nodesArr = data["nodes"] as JsonArray ?? data["node_list"] as JsonArray ?? data["list"] as JsonArray;
         if (nodesArr is not null)
         {
             foreach (var item in nodesArr)
@@ -647,20 +1044,49 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
         return list.OrderBy(n => n.NetValue).ToList();
     }
 
+    public JsonObject BuildPreDispatchVerifyPayload(
+        string bizKey = DefaultGameBiz,
+        string? nodeId = null,
+        IReadOnlyList<string>? regionIds = null)
+    {
+        var effectiveBiz = string.IsNullOrWhiteSpace(bizKey) ? DefaultGameBiz : bizKey.Trim();
+        var effectiveNodeId = nodeId?.Trim() ?? string.Empty;
+        var regionsArr = new JsonArray();
+        if (regionIds is { Count: > 0 })
+        {
+            foreach (var r in regionIds)
+            {
+                if (!string.IsNullOrWhiteSpace(r)) regionsArr.Add(r.Trim());
+            }
+        }
+
+        var signMap = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["biz_key"] = effectiveBiz,
+            ["node_id"] = effectiveNodeId
+        };
+        if (regionsArr.Count > 0)
+        {
+            signMap["regions"] = regionsArr.ToJsonString();
+        }
+
+        return new JsonObject
+        {
+            ["biz_key"] = effectiveBiz,
+            ["node_id"] = effectiveNodeId,
+            ["regions"] = regionsArr,
+            ["sign"] = SignParameters(signMap, _appKey)
+        };
+    }
+
     public Task<JsonObject> PreDispatchVerifyAsync(
         MihoyoCloudCredentials creds,
         string bizKey = DefaultGameBiz,
+        string? nodeId = null,
+        IReadOnlyList<string>? regionIds = null,
         CancellationToken ct = default)
     {
-        var signMap = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["biz_key"] = bizKey
-        };
-        var body = new JsonObject
-        {
-            ["biz_key"] = bizKey,
-            ["sign"] = SignParameters(signMap, _appKey)
-        };
+        var body = BuildPreDispatchVerifyPayload(bizKey, nodeId, regionIds);
         return SendJsonAsync(HttpMethod.Post, "/dispatcher/api/preDispatchVerify", creds, body, ct);
     }
 
@@ -674,13 +1100,24 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
         var fps = opt.Fps > 0 ? opt.Fps : 60;
         var bitRate = opt.BitRate > 0 ? opt.BitRate : 5_120_000;
         var env = string.IsNullOrWhiteSpace(opt.Env) ? "2" : opt.Env.Trim();
+        var queueType = NormalizeQueueType(opt.QueueType);
+
+        // 对齐线上 ys web.js mod 50757 `s()` 构造的 hk4e_cn deviceInfo (Base64 UTF-8)
+        var deviceInfoJson = new JsonObject
+        {
+            ["deviceName"] = "Unknown",
+            ["systemVersion"] = "Windows 10",
+            ["deviceInfo"] = "operatingSystem:Windows 10&deviceModel:Unknown&processorCount:8&processorType:Unknown&systemMemorySize:8&graphicsDeviceName:Unknown"
+        }.ToJsonString();
+        var deviceInfoB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(deviceInfoJson));
 
         var userDataObj = new JsonObject
         {
-            ["dpi"] = 1,
+            ["dpi"] = DefaultDesktopDpi,
             ["w"] = opt.Width > 0 ? opt.Width : 1920,
             ["h"] = opt.Height > 0 ? opt.Height : 1080,
-            ["lang"] = lang
+            ["lang"] = lang,
+            ["di"] = deviceInfoB64
         };
         var userDataJson = userDataObj.ToJsonString();
         var cmdLine = string.Empty;
@@ -723,17 +1160,27 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
             ["ext_data"] = string.Empty,
             ["fps"] = fps,
             ["hint"] = null,
-            ["lang"] = lang,
-            ["net_state"] = 0,
+            ["net_state"] = DefaultDesktopNetState,
             ["node_id"] = opt.NodeId ?? string.Empty,
             ["queue_switch"] = opt.QueueSwitch,
-            ["queue_type"] = opt.QueueType,
+            ["queue_type"] = queueType,
             ["regions"] = regionsArr,
             ["resolution"] = resolution,
             ["sign"] = sign,
             ["user_data"] = userDataJson,
             ["using_new_cmd_line"] = true
         };
+    }
+
+    private static string NormalizeQueueType(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        var trimmed = raw.Trim();
+        if (string.Equals(trimmed, "coin", StringComparison.OrdinalIgnoreCase) || trimmed == "1")
+        {
+            return "coin";
+        }
+        return string.Empty;
     }
 
     public async Task<MihoyoDispatchResult> PaasDispatchAsync(
@@ -860,7 +1307,7 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
         }
 
         // 2. 状态检查 + 节点信息
-        try { await StatusCheckAsync(creds, ct).ConfigureAwait(false); } catch (Exception ex) when (ex is not OperationCanceledException)
+        try { await StatusCheckAsync(creds, opt.BizKey, ct).ConfigureAwait(false); } catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger?.LogDebug(ex, "云原神 statusCheck 非致命失败，继续调度");
         }
@@ -870,7 +1317,7 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
         {
             try
             {
-                var nodes = await GetNodesInfoAsync(creds, ct).ConfigureAwait(false);
+                var nodes = await GetNodesInfoAsync(creds, effectiveOpt.BizKey, DefaultSpeedClientType, ct).ConfigureAwait(false);
                 if (nodes.Count > 0)
                 {
                     effectiveOpt = effectiveOpt with
@@ -887,7 +1334,7 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
         }
 
         // 3. 调度前校验
-        try { await PreDispatchVerifyAsync(creds, effectiveOpt.BizKey, ct).ConfigureAwait(false); }
+        try { await PreDispatchVerifyAsync(creds, effectiveOpt.BizKey, effectiveOpt.NodeId, effectiveOpt.RegionIds, ct).ConfigureAwait(false); }
         catch (MihoyoApiException ex) when (IsAuthRetcode(ex.Retcode))
         {
             throw new HeadlessTaskFailureException("LOGIN_REQUIRED", $"LOGIN_REQUIRED: {ex.ApiMessage}", exitCode: 21, innerException: ex);
@@ -1136,7 +1583,7 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
     private void ApplyStandardHeaders(HttpRequestMessage req, MihoyoCloudCredentials creds)
     {
         var deviceId = creds.EnsureDeviceId();
-        req.Headers.TryAddWithoutValidation("x-rpc-combo_token", BuildComboTokenHeader(creds, _appKey));
+        req.Headers.TryAddWithoutValidation("x-rpc-combo_token", BuildComboTokenHeader(creds, _comboAppKey));
         req.Headers.TryAddWithoutValidation("x-rpc-app_id", creds.AppId);
         req.Headers.TryAddWithoutValidation("x-rpc-client_type", creds.ClientType);
         req.Headers.TryAddWithoutValidation("x-rpc-app_version", creds.AppVersion);
@@ -1148,8 +1595,8 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
         req.Headers.TryAddWithoutValidation("x-rpc-vendor_id", "2");
         req.Headers.TryAddWithoutValidation("x-rpc-cg_game_biz", creds.GameBiz);
         req.Headers.TryAddWithoutValidation("x-rpc-op_biz", creds.OpBiz);
-        req.Headers.TryAddWithoutValidation("x-rpc-language", "zh-CN");
-        req.Headers.TryAddWithoutValidation("x-rpc-cps", "mihoyo");
+        req.Headers.TryAddWithoutValidation("x-rpc-language", "zh-cn");
+        req.Headers.TryAddWithoutValidation("x-rpc-cps", "pc_mihoyo");
         if (!string.IsNullOrWhiteSpace(creds.DeviceFp))
         {
             req.Headers.TryAddWithoutValidation("x-rpc-device_fp", creds.DeviceFp);
