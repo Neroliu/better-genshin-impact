@@ -899,6 +899,46 @@ static void RunSelfTest(IServiceProvider sp)
             || nodeStr != string.Empty)
             throw new InvalidOperationException($"BuildGetNodesInfoPayload mismatch (node must be empty string): {nodesPayload.ToJsonString()}");
 
+        var listPingPayload = MihoyoGenshinCloudHttpClient.BuildListPingServerPayload("hk4e_cn", 16);
+        if (listPingPayload["biz_key"]?.GetValue<string>() != "hk4e_cn"
+            || listPingPayload["ext_data"]?.GetValue<string>() != "{\"platform\":16}")
+            throw new InvalidOperationException($"BuildListPingServerPayload mismatch: {listPingPayload.ToJsonString()}");
+
+        var samplePingServers = new[]
+        {
+            new MihoyoPingServerInfo(101, "198.51.100.11:443", "华东-上海", "1", 310000, 1, "node-sh", "wss://ping-sh.example:443/ping", false),
+            new MihoyoPingServerInfo(102, "198.51.100.12:443", "华南-广州", "2", 440000, 2, "node-gz", "wss://ping-gz.example:443/ping", false)
+        };
+        var encodedPingB64 = Convert.ToBase64String(MihoyoPingServerInfo.EncodeListPingSvrRspProtobuf(samplePingServers));
+        var decodedPingServers = MihoyoGenshinCloudHttpClient.ParsePingServersResponse(
+            new System.Text.Json.Nodes.JsonObject { ["sdk_param"] = encodedPingB64 });
+        if (decodedPingServers.Count != 2
+            || decodedPingServers[0].PingServerId != 101
+            || decodedPingServers[0].NodeId != "node-sh"
+            || decodedPingServers[0].ProvinceId != 310000
+            || decodedPingServers[1].NodeId != "node-gz")
+            throw new InvalidOperationException($"ListPingSvrRsp protobuf roundtrip failed: count={decodedPingServers.Count}");
+
+        var pingNodeJson = MihoyoGenshinCloudHttpClient.BuildPingResultsNodeJson(
+            decodedPingServers,
+            new System.Collections.Generic.Dictionary<uint, int> { [101] = 15, [102] = 35 },
+            bandwidthMbps: 50d);
+        var pingNodeObj = System.Text.Json.Nodes.JsonNode.Parse(pingNodeJson) as System.Text.Json.Nodes.JsonObject;
+        var pingArr = pingNodeObj?["ping_results"] as System.Text.Json.Nodes.JsonArray;
+        var pingFirst = pingArr?[0] as System.Text.Json.Nodes.JsonObject;
+        if (pingNodeObj?["bandwidth"]?.GetValue<double>() != 50d
+            || pingArr?.Count != 2
+            || pingFirst?["ping_server_id"]?.GetValue<uint>() != 101
+            || pingFirst?["province_id"]?.GetValue<string>() != "310000"
+            || pingFirst?["rtt"]?.GetValue<int>() != 15)
+            throw new InvalidOperationException($"BuildPingResultsNodeJson mismatch: {pingNodeJson}");
+
+        var fallbackNode = MihoyoGenshinCloudHttpClient.SelectFallbackNodeFromPingServers(
+            decodedPingServers,
+            new System.Collections.Generic.Dictionary<uint, int> { [101] = 35, [102] = 12 });
+        if (fallbackNode?.NodeId != "node-gz" || fallbackNode.RegionIds.Count != 1 || fallbackNode.RegionIds[0] != "2")
+            throw new InvalidOperationException($"SelectFallbackNodeFromPingServers mismatch: {fallbackNode?.NodeId}");
+
         using (var passportReq = new HttpRequestMessage(HttpMethod.Post, "https://passport-api.mihoyo.com/account/ma-cn-session/web/webVerifyForGame"))
         {
             MihoyoGenshinCloudHttpClient.ApplyPassportVerifyHeaders(passportReq, "dev-uuid-1", "fp-1");
@@ -971,8 +1011,8 @@ static void RunSelfTest(IServiceProvider sp)
                 TerminalType: MihoyoGenshinCloudHttpClient.DefaultTerminalType)));
         var mihoyoNode = sessionPayload["mihoyo"] as System.Text.Json.Nodes.JsonObject;
         if (mihoyoNode?["aid"]?.GetValue<string>() != "12345678"
-            || mihoyoNode?["sdk_version"]?.GetValue<string>() != "6.2.0.25"
-            || mihoyoNode?["terminal_type"]?.GetValue<uint>() != 16)
+            || mihoyoNode?["sdk_version"]?.GetValue<string>() != "6.1.0.66"
+            || mihoyoNode?["terminal_type"]?.GetValue<uint>() != 5)
             throw new InvalidOperationException($"BuildCreateMihoyoSessionPayload self-test failed: {sessionPayload.ToJsonString()}");
     }
 

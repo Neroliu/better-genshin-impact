@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -448,6 +450,236 @@ public sealed class SdkStartGameParams
     }
 }
 
+/// <summary>
+/// <c>proto.common.PingSvrInfo</c>（来自 <c>/dispatcher/api/listPingServer</c> 响应的 <c>sdk_param</c> Base64 Protobuf 或 JSON <c>ping_svr</c>）。
+/// 字段号与米哈游云原神线上 <c>cg-sdk</c> 1..9 完全一致。
+/// </summary>
+public sealed record MihoyoPingServerInfo(
+    uint PingServerId,
+    string Addr,
+    string DisplayName,
+    string RegionId,
+    long ProvinceId,
+    uint IspType,
+    string NodeId,
+    string WssUrl,
+    bool IsIpv6 = false)
+{
+    public static List<MihoyoPingServerInfo> DecodeListPingSvrRspBase64(string base64OrUrlSafe)
+    {
+        if (string.IsNullOrWhiteSpace(base64OrUrlSafe))
+            return new List<MihoyoPingServerInfo>();
+
+        var normalized = base64OrUrlSafe.Trim().Replace('-', '+').Replace('_', '/');
+        var mod = normalized.Length % 4;
+        if (mod == 2) normalized += "==";
+        else if (mod == 3) normalized += "=";
+
+        var bytes = Convert.FromBase64String(normalized);
+        return DecodeListPingSvrRspProtobuf(bytes);
+    }
+
+    /// <summary>解码 <c>proto.msg.ListPingSvrRsp</c>（repeated field 1: <c>proto.common.PingSvrInfo</c>）。</summary>
+    public static List<MihoyoPingServerInfo> DecodeListPingSvrRspProtobuf(ReadOnlySpan<byte> data)
+    {
+        var list = new List<MihoyoPingServerInfo>();
+        var offset = 0;
+        while (offset < data.Length)
+        {
+            var tag = ReadVarint(data, ref offset);
+            var fieldNumber = (int)(tag >> 3);
+            var wireType = (int)(tag & 0x07);
+            if (fieldNumber <= 0)
+                throw new FormatException($"无效的 ListPingSvrRsp Protobuf 字段号: {fieldNumber}");
+
+            if (fieldNumber == 1 && wireType == 2)
+            {
+                var len = checked((int)ReadVarint(data, ref offset));
+                if (len < 0 || offset + len > data.Length)
+                    throw new FormatException($"ListPingSvrRsp PingSvrInfo 长度越界: len={len}");
+                list.Add(DecodePingSvrInfoProtobuf(data.Slice(offset, len)));
+                offset += len;
+            }
+            else
+            {
+                SkipField(data, ref offset, wireType);
+            }
+        }
+        return list;
+    }
+
+    public static MihoyoPingServerInfo DecodePingSvrInfoProtobuf(ReadOnlySpan<byte> data)
+    {
+        uint pingServerId = 0;
+        var addr = string.Empty;
+        var displayName = string.Empty;
+        var regionId = string.Empty;
+        long provinceId = 0;
+        uint ispType = 0;
+        var nodeId = string.Empty;
+        var wssUrl = string.Empty;
+        var isIpv6 = false;
+
+        var offset = 0;
+        while (offset < data.Length)
+        {
+            var tag = ReadVarint(data, ref offset);
+            var fieldNumber = (int)(tag >> 3);
+            var wireType = (int)(tag & 0x07);
+            if (fieldNumber <= 0)
+                throw new FormatException($"无效的 PingSvrInfo Protobuf 字段号: {fieldNumber}");
+
+            switch (fieldNumber)
+            {
+                case 1 when wireType == 0:
+                    pingServerId = unchecked((uint)ReadVarint(data, ref offset));
+                    break;
+                case 2 when wireType == 2:
+                    addr = ReadString(data, ref offset);
+                    break;
+                case 3 when wireType == 2:
+                    displayName = ReadString(data, ref offset);
+                    break;
+                case 4 when wireType == 2:
+                    regionId = ReadString(data, ref offset);
+                    break;
+                case 5 when wireType == 0:
+                    provinceId = unchecked((long)ReadVarint(data, ref offset));
+                    break;
+                case 6 when wireType == 0:
+                    ispType = unchecked((uint)ReadVarint(data, ref offset));
+                    break;
+                case 7 when wireType == 2:
+                    nodeId = ReadString(data, ref offset);
+                    break;
+                case 8 when wireType == 2:
+                    wssUrl = ReadString(data, ref offset);
+                    break;
+                case 9 when wireType == 0:
+                    isIpv6 = ReadVarint(data, ref offset) != 0;
+                    break;
+                default:
+                    SkipField(data, ref offset, wireType);
+                    break;
+            }
+        }
+
+        return new MihoyoPingServerInfo(
+            pingServerId,
+            addr,
+            displayName,
+            regionId,
+            provinceId,
+            ispType,
+            nodeId,
+            wssUrl,
+            isIpv6);
+    }
+
+    public static byte[] EncodeListPingSvrRspProtobuf(IEnumerable<MihoyoPingServerInfo> items)
+    {
+        using var ms = new MemoryStream();
+        foreach (var item in items)
+        {
+            var itemBytes = item.EncodeProtobuf();
+            WriteVarint(ms, (1UL << 3) | 2UL);
+            WriteVarint(ms, (ulong)itemBytes.Length);
+            ms.Write(itemBytes, 0, itemBytes.Length);
+        }
+        return ms.ToArray();
+    }
+
+    public byte[] EncodeProtobuf()
+    {
+        using var ms = new MemoryStream();
+        if (PingServerId != 0) WriteVarintField(ms, 1, PingServerId);
+        WriteStringField(ms, 2, Addr);
+        WriteStringField(ms, 3, DisplayName);
+        WriteStringField(ms, 4, RegionId);
+        if (ProvinceId != 0) WriteVarintField(ms, 5, unchecked((ulong)ProvinceId));
+        if (IspType != 0) WriteVarintField(ms, 6, IspType);
+        WriteStringField(ms, 7, NodeId);
+        WriteStringField(ms, 8, WssUrl);
+        if (IsIpv6) WriteVarintField(ms, 9, 1);
+        return ms.ToArray();
+    }
+
+    private static ulong ReadVarint(ReadOnlySpan<byte> data, ref int offset)
+    {
+        ulong value = 0;
+        var shift = 0;
+        while (offset < data.Length)
+        {
+            var b = data[offset++];
+            value |= (ulong)(b & 0x7F) << shift;
+            if ((b & 0x80) == 0) return value;
+            shift += 7;
+            if (shift >= 64) throw new FormatException("Protobuf varint 超过 64 位上限");
+        }
+        throw new FormatException("Protobuf varint 数据截断");
+    }
+
+    private static string ReadString(ReadOnlySpan<byte> data, ref int offset)
+    {
+        var len = checked((int)ReadVarint(data, ref offset));
+        if (len < 0 || offset + len > data.Length)
+            throw new FormatException($"Protobuf length-delimited 字段越界: len={len}");
+        var s = Encoding.UTF8.GetString(data.Slice(offset, len));
+        offset += len;
+        return s;
+    }
+
+    private static void SkipField(ReadOnlySpan<byte> data, ref int offset, int wireType)
+    {
+        switch (wireType)
+        {
+            case 0:
+                _ = ReadVarint(data, ref offset);
+                break;
+            case 1:
+                if (offset + 8 > data.Length) throw new FormatException("Protobuf fixed64 字段截断");
+                offset += 8;
+                break;
+            case 2:
+                var len = checked((int)ReadVarint(data, ref offset));
+                if (len < 0 || offset + len > data.Length) throw new FormatException("Protobuf length-delimited 跳过越界");
+                offset += len;
+                break;
+            case 5:
+                if (offset + 4 > data.Length) throw new FormatException("Protobuf fixed32 字段截断");
+                offset += 4;
+                break;
+            default:
+                throw new FormatException($"不支持的 Protobuf wireType: {wireType}");
+        }
+    }
+
+    private static void WriteVarint(Stream stream, ulong value)
+    {
+        while (value >= 0x80)
+        {
+            stream.WriteByte((byte)((value & 0x7F) | 0x80));
+            value >>= 7;
+        }
+        stream.WriteByte((byte)value);
+    }
+
+    private static void WriteVarintField(Stream stream, int fieldNumber, ulong value)
+    {
+        WriteVarint(stream, (ulong)(fieldNumber << 3));
+        WriteVarint(stream, value);
+    }
+
+    private static void WriteStringField(Stream stream, int fieldNumber, string? value)
+    {
+        if (string.IsNullOrEmpty(value)) return;
+        var bytes = Encoding.UTF8.GetBytes(value);
+        WriteVarint(stream, (ulong)((fieldNumber << 3) | 2));
+        WriteVarint(stream, (ulong)bytes.Length);
+        stream.Write(bytes, 0, bytes.Length);
+    }
+}
+
 public sealed record MihoyoDispatchNode(
     string NodeId,
     string Name,
@@ -533,8 +765,11 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
     /// <summary>ys combo-web.js (<c>combo-web.8c4c099d.js</c>) <c>sdk_version</c>。</summary>
     public const string DefaultComboMdkVersion = "2.58.1";
     public const string DefaultAppVersion = "7.3.0";
-    public const string DefaultCgSdkVersion = "6.2.0.25";
-    public const int DefaultTerminalType = 16;
+    public const string DefaultCgSdkVersion = "6.1.0.66";
+    /// <summary><c>proto.enumerate.ClientTerminalType.CTT_WEB_PC = 5</c>（用于 <c>StartGameReq.terminal_type</c>）。</summary>
+    public const int DefaultTerminalType = 5;
+    /// <summary><c>WebPC = 16</c>（用于 HTTP <c>listPingServer</c> <c>ext_data.platform</c>）。</summary>
+    public const int DefaultPingPlatform = 16;
     public const int DefaultSpeedClientType = 7; // Web = 7, Mobile = 8
     public const int DefaultDesktopNetState = 4; // WIFI = 1, NET_4G = 2, UNKNOWN = 4
     public const int DefaultDesktopDpi = 96;
@@ -1011,6 +1246,284 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
         return SendJsonAsync(HttpMethod.Post, "/dispatcher/api/statusCheck", creds, BuildStatusCheckPayload(effectiveBiz), ct);
     }
 
+    public static JsonObject BuildListPingServerPayload(
+        string bizKey = DefaultGameBiz,
+        int platform = DefaultPingPlatform)
+    {
+        var extData = new JsonObject
+        {
+            ["platform"] = platform > 0 ? platform : DefaultPingPlatform
+        }.ToJsonString(RelaxedCompactJsonOptions);
+        return new JsonObject
+        {
+            ["biz_key"] = string.IsNullOrWhiteSpace(bizKey) ? DefaultGameBiz : bizKey.Trim(),
+            ["ext_data"] = extData
+        };
+    }
+
+    /// <summary>
+    /// 从 <c>/dispatcher/api/listPingServer</c> 响应解析测速节点列表：
+    /// 优先解码 <c>sdk_param</c>（Base64 Protobuf <c>proto.msg.ListPingSvrRsp</c>，对齐线上 <c>ys web.js</c> <c>ee()</c>），
+    /// 若缺失则回退解析 JSON 数组 <c>ping_svr</c>/<c>ping_svr_infos</c>/<c>list</c>。
+    /// </summary>
+    public static List<MihoyoPingServerInfo> ParsePingServersResponse(JsonObject? data)
+    {
+        var result = new List<MihoyoPingServerInfo>();
+        if (data is null) return result;
+
+        var sdkParam = ReadStringProperty(data, "sdk_param");
+        if (!string.IsNullOrWhiteSpace(sdkParam))
+        {
+            try
+            {
+                var decoded = MihoyoPingServerInfo.DecodeListPingSvrRspBase64(sdkParam);
+                if (decoded.Count > 0)
+                {
+                    result.AddRange(decoded);
+                    return result;
+                }
+            }
+            catch
+            {
+                // Fall back to JSON fields when sdk_param is not valid protobuf
+            }
+        }
+
+        var arr = data["ping_svr"] as JsonArray
+                  ?? data["ping_svr_infos"] as JsonArray
+                  ?? data["list"] as JsonArray;
+        if (arr is not null)
+        {
+            foreach (var item in arr)
+            {
+                if (item is not JsonObject obj) continue;
+                var pingServerId = unchecked((uint)(ReadLongProperty(obj, "ping_server_id") ?? 0));
+                var addr = ReadStringProperty(obj, "addr") ?? string.Empty;
+                var displayName = ReadStringProperty(obj, "display_name") ?? string.Empty;
+                var regionId = ReadStringProperty(obj, "region_id") ?? string.Empty;
+                var provinceId = ReadLongProperty(obj, "province_id") ?? 0;
+                var ispType = unchecked((uint)(ReadLongProperty(obj, "isp_type") ?? 0));
+                var nodeId = ReadStringProperty(obj, "node_id") ?? string.Empty;
+                var wssUrl = ReadStringProperty(obj, "wss_url") ?? string.Empty;
+                var isIpv6 = ReadBoolProperty(obj, "is_ipv6") ?? false;
+                if (!string.IsNullOrWhiteSpace(nodeId) || pingServerId != 0 || !string.IsNullOrWhiteSpace(wssUrl))
+                {
+                    result.Add(new MihoyoPingServerInfo(
+                        pingServerId,
+                        addr,
+                        displayName,
+                        regionId,
+                        provinceId,
+                        ispType,
+                        nodeId,
+                        wssUrl,
+                        isIpv6));
+                }
+            }
+        }
+
+        return result;
+    }
+
+    public async Task<IReadOnlyList<MihoyoPingServerInfo>> ListPingServerAsync(
+        MihoyoCloudCredentials creds,
+        string? bizKey = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(creds);
+        var effectiveBiz = string.IsNullOrWhiteSpace(bizKey) ? creds.GameBiz : bizKey;
+        var platform = int.TryParse(creds.ClientType, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedPlat) && parsedPlat > 0
+            ? parsedPlat
+            : DefaultPingPlatform;
+        var payload = BuildListPingServerPayload(effectiveBiz, platform);
+        var data = await SendJsonAsync(HttpMethod.Post, "/dispatcher/api/listPingServer", creds, payload, ct)
+            .ConfigureAwait(false);
+        return ParsePingServersResponse(data);
+    }
+
+    /// <summary>
+    /// 测量单个测速节点的 TCP 建连 RTT（毫秒），不可达或超时时回退到 <paramref name="fallbackRttMs"/>（默认 20ms）。
+    /// </summary>
+    public static async Task<int> MeasurePingServerRttMsAsync(
+        MihoyoPingServerInfo server,
+        int fallbackRttMs = 20,
+        int timeoutMs = 1500,
+        CancellationToken ct = default)
+    {
+        if (!TryExtractHostPort(server, out var host, out var port))
+        {
+            return fallbackRttMs;
+        }
+
+        try
+        {
+            using var tcp = new TcpClient();
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(Math.Clamp(timeoutMs, 200, 5000));
+            var sw = Stopwatch.StartNew();
+            await tcp.ConnectAsync(host, port, timeoutCts.Token).ConfigureAwait(false);
+            sw.Stop();
+            return Math.Clamp((int)Math.Round(sw.Elapsed.TotalMilliseconds), 1, 5000);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return fallbackRttMs;
+        }
+    }
+
+    private static bool TryExtractHostPort(MihoyoPingServerInfo server, out string host, out int port)
+    {
+        host = string.Empty;
+        port = 0;
+
+        if (!string.IsNullOrWhiteSpace(server.WssUrl)
+            && Uri.TryCreate(server.WssUrl.Trim(), UriKind.Absolute, out var uri)
+            && !string.IsNullOrWhiteSpace(uri.Host))
+        {
+            host = uri.Host;
+            port = uri.Port > 0
+                ? uri.Port
+                : (string.Equals(uri.Scheme, "ws", StringComparison.OrdinalIgnoreCase) || string.Equals(uri.Scheme, "http", StringComparison.OrdinalIgnoreCase) ? 80 : 443);
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(server.Addr))
+        {
+            var raw = server.Addr.Trim();
+            if (Uri.TryCreate($"tcp://{raw}", UriKind.Absolute, out var addrUri) && !string.IsNullOrWhiteSpace(addrUri.Host))
+            {
+                host = addrUri.Host;
+                port = addrUri.Port > 0 ? addrUri.Port : 443;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 构造 <c>/dispatcher/api/getNodesInfo</c> 所需的 <c>node</c> JSON 字符串（对齐线上 <c>ys web.js</c> + <c>cg-sdk</c> <c>doSpeedTest</c>）。
+    /// 注意 <c>province_id</c> 按线上 <c>g.toString()</c> 输出为字符串。
+    /// </summary>
+    public static string BuildPingResultsNodeJson(
+        IReadOnlyList<MihoyoPingServerInfo> servers,
+        IReadOnlyDictionary<uint, int>? rttByServerId = null,
+        double bandwidthMbps = 50d,
+        int defaultRttMs = 20)
+    {
+        var pingResults = new JsonArray();
+        if (servers is not null)
+        {
+            foreach (var s in servers)
+            {
+                var rtt = rttByServerId is not null && rttByServerId.TryGetValue(s.PingServerId, out var measured) && measured >= 0
+                    ? measured
+                    : defaultRttMs;
+                pingResults.Add(new JsonObject
+                {
+                    ["ping_server_id"] = s.PingServerId,
+                    ["node_id"] = s.NodeId ?? string.Empty,
+                    ["display_name"] = s.DisplayName ?? string.Empty,
+                    ["region_id"] = s.RegionId ?? string.Empty,
+                    ["province_id"] = s.ProvinceId.ToString(CultureInfo.InvariantCulture),
+                    ["isp_type"] = s.IspType,
+                    ["rtt"] = rtt,
+                    ["loss_rate"] = 0,
+                    ["jitter"] = 0,
+                    ["out_of_order"] = 0
+                });
+            }
+        }
+
+        var root = new JsonObject
+        {
+            ["bandwidth"] = bandwidthMbps,
+            ["ping_results"] = pingResults
+        };
+        return root.ToJsonString(RelaxedCompactJsonOptions);
+    }
+
+    public static async Task<(string NodeJson, Dictionary<uint, int> RttByServerId)> BuildPingResultsNodeJsonAsync(
+        IReadOnlyList<MihoyoPingServerInfo> servers,
+        bool measureRtt = true,
+        double bandwidthMbps = 50d,
+        int fallbackRttMs = 20,
+        CancellationToken ct = default)
+    {
+        var rttMap = new Dictionary<uint, int>();
+        if (servers is { Count: > 0 })
+        {
+            if (measureRtt)
+            {
+                var tasks = servers.Select(async s =>
+                {
+                    var rtt = await MeasurePingServerRttMsAsync(s, fallbackRttMs, timeoutMs: 1500, ct).ConfigureAwait(false);
+                    return (s.PingServerId, rtt);
+                }).ToArray();
+                var measured = await Task.WhenAll(tasks).ConfigureAwait(false);
+                foreach (var (id, rtt) in measured)
+                {
+                    rttMap[id] = rtt;
+                }
+            }
+            else
+            {
+                foreach (var s in servers)
+                {
+                    rttMap[s.PingServerId] = fallbackRttMs;
+                }
+            }
+        }
+
+        return (BuildPingResultsNodeJson(servers, rttMap, bandwidthMbps, fallbackRttMs), rttMap);
+    }
+
+    /// <summary>
+    /// 当 <c>getNodesInfo</c> 异常或返回空列表时，从 <c>listPingServer</c> 结果中挑选最低 RTT 节点并提取 <c>node_id</c> 与 <c>region_ids</c> 作为回退，
+    /// 确保 <c>preDispatchVerify</c> 与 <c>paasDispatch</c> 不会发送空 <c>node_id=""</c>。
+    /// </summary>
+    public static MihoyoDispatchNode? SelectFallbackNodeFromPingServers(
+        IReadOnlyList<MihoyoPingServerInfo>? servers,
+        IReadOnlyDictionary<uint, int>? rttByServerId = null,
+        int defaultRttMs = 20)
+    {
+        if (servers is null || servers.Count == 0) return null;
+        var candidates = servers
+            .Where(s => !string.IsNullOrWhiteSpace(s.NodeId))
+            .Select(s => (
+                Server: s,
+                Rtt: rttByServerId is not null && rttByServerId.TryGetValue(s.PingServerId, out var r) && r >= 0 ? r : defaultRttMs
+            ))
+            .OrderBy(x => x.Rtt)
+            .ToList();
+        if (candidates.Count == 0) return null;
+
+        var best = candidates[0];
+        var regionIds = servers
+            .Where(s => string.Equals(s.NodeId, best.Server.NodeId, StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(s.RegionId))
+            .Select(s => s.RegionId.Trim())
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        return new MihoyoDispatchNode(
+            best.Server.NodeId.Trim(),
+            string.IsNullOrWhiteSpace(best.Server.DisplayName) ? best.Server.NodeId.Trim() : best.Server.DisplayName,
+            regionIds,
+            best.Rtt,
+            new JsonObject
+            {
+                ["node_id"] = best.Server.NodeId,
+                ["display_name"] = best.Server.DisplayName,
+                ["region_id"] = best.Server.RegionId,
+                ["rtt"] = best.Rtt
+            },
+            Recommend: false);
+    }
+
     public static JsonObject BuildGetNodesInfoPayload(
         string bizKey = DefaultGameBiz,
         int speedClientType = DefaultSpeedClientType,
@@ -1034,14 +1547,22 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
             .FirstOrDefault();
     }
 
-    public async Task<IReadOnlyList<MihoyoDispatchNode>> GetNodesInfoAsync(
+    public Task<IReadOnlyList<MihoyoDispatchNode>> GetNodesInfoAsync(
         MihoyoCloudCredentials creds,
         string? bizKey = null,
         int speedClientType = DefaultSpeedClientType,
         CancellationToken ct = default)
+        => GetNodesInfoAsync(creds, bizKey, speedClientType, node: null, ct);
+
+    public async Task<IReadOnlyList<MihoyoDispatchNode>> GetNodesInfoAsync(
+        MihoyoCloudCredentials creds,
+        string? bizKey,
+        int speedClientType,
+        string? node,
+        CancellationToken ct = default)
     {
         var effectiveBiz = string.IsNullOrWhiteSpace(bizKey) ? creds.GameBiz : bizKey;
-        var payload = BuildGetNodesInfoPayload(effectiveBiz, speedClientType);
+        var payload = BuildGetNodesInfoPayload(effectiveBiz, speedClientType, node);
         var data = await SendJsonAsync(HttpMethod.Post, "/dispatcher/api/getNodesInfo", creds, payload, ct)
             .ConfigureAwait(false);
         var list = new List<MihoyoDispatchNode>();
@@ -1352,22 +1873,51 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
         var effectiveOpt = opt;
         if (string.IsNullOrWhiteSpace(effectiveOpt.NodeId))
         {
+            IReadOnlyList<MihoyoPingServerInfo> pingServers = Array.Empty<MihoyoPingServerInfo>();
+            Dictionary<uint, int>? rttByServerId = null;
+            string? nodeJson = null;
+
             try
             {
-                var nodes = await GetNodesInfoAsync(creds, effectiveOpt.BizKey, DefaultSpeedClientType, ct).ConfigureAwait(false);
-                var bestNode = SelectBestNode(nodes);
-                if (bestNode is not null)
+                pingServers = await ListPingServerAsync(creds, effectiveOpt.BizKey, ct).ConfigureAwait(false);
+                if (pingServers.Count > 0)
                 {
-                    effectiveOpt = effectiveOpt with
-                    {
-                        NodeId = bestNode.NodeId,
-                        RegionIds = effectiveOpt.RegionIds.Count > 0 ? effectiveOpt.RegionIds : bestNode.RegionIds
-                    };
+                    (nodeJson, rttByServerId) = await BuildPingResultsNodeJsonAsync(
+                        pingServers,
+                        measureRtt: _ownsHttpClient,
+                        bandwidthMbps: 50d,
+                        fallbackRttMs: 20,
+                        ct: ct).ConfigureAwait(false);
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _logger?.LogDebug(ex, "云原神 getNodesInfo 非致命失败，将使用默认节点调度");
+                _logger?.LogDebug(ex, "云原神 listPingServer 非致命失败，将直接尝试 getNodesInfo");
+            }
+
+            MihoyoDispatchNode? bestNode = null;
+            try
+            {
+                var nodes = await GetNodesInfoAsync(creds, effectiveOpt.BizKey, DefaultSpeedClientType, nodeJson, ct).ConfigureAwait(false);
+                bestNode = SelectBestNode(nodes);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger?.LogWarning(ex, "云原神 getNodesInfo 失败，准备使用 listPingServer 节点回退");
+            }
+
+            if (bestNode is null || string.IsNullOrWhiteSpace(bestNode.NodeId))
+            {
+                bestNode = SelectFallbackNodeFromPingServers(pingServers, rttByServerId);
+            }
+
+            if (bestNode is not null && !string.IsNullOrWhiteSpace(bestNode.NodeId))
+            {
+                effectiveOpt = effectiveOpt with
+                {
+                    NodeId = bestNode.NodeId,
+                    RegionIds = effectiveOpt.RegionIds.Count > 0 ? effectiveOpt.RegionIds : bestNode.RegionIds
+                };
             }
         }
 
