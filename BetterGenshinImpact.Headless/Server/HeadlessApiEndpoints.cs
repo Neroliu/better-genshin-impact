@@ -464,6 +464,13 @@ public static class HeadlessApiEndpoints
                 var purpose = NormalizeBrowserPurpose(body["purpose"]?.GetValue<string>(), defaultPurpose: "task");
                 if (purpose == "login")
                 {
+                    if (NativeRuntimeProvider.IsNativeModeRequested() && runtime.NativeRuntimeProvider is not null)
+                    {
+                        var nativeSt = await runtime.NativeRuntimeProvider.NativeQrLogin
+                            .OpenLoginAsync(runtime.DataDir, accountTag, ct).ConfigureAwait(false);
+                        nativeSt["purpose"] = purpose;
+                        return Results.Json(ApiEnvelope.Ok(nativeSt, "云原神原生协议登录已就绪"));
+                    }
                     if (!string.Equals(runtime.LoginBrowserSession.ActiveAccountTag, safeAccount, StringComparison.Ordinal))
                     {
                         runtime.DedicatedLoginService.ClearCache();
@@ -504,6 +511,7 @@ public static class HeadlessApiEndpoints
             if (purpose == "login")
             {
                 // 仅分离/停止登录浏览器，绝不干扰正在运行的任务浏览器 (:9222)
+                runtime.NativeRuntimeProvider?.NativeQrLogin.Clear();
                 runtime.DedicatedLoginService.ClearCache();
                 await runtime.LoginBrowserSession.StopAsync(closeOwnedBrowser: !runtime.LoginBrowserSession.IsSharedCdpMode, ct).ConfigureAwait(false);
             }
@@ -584,6 +592,17 @@ public static class HeadlessApiEndpoints
         {
             try
             {
+                if (NativeRuntimeProvider.IsNativeModeRequested() && runtime.NativeRuntimeProvider is not null)
+                {
+                    var (nativePng, _, already) = await runtime.NativeRuntimeProvider.NativeQrLogin
+                        .StartQrCodeAsync(runtime.DataDir, account_tag ?? "default", forceRefresh: false, ct).ConfigureAwait(false);
+                    if (already || nativePng.Length == 0)
+                    {
+                        return Results.Json(ApiEnvelope.Fail(already ? "账号已登录，无需扫码" : "未能获取到米游社登录二维码"), statusCode: 404);
+                    }
+                    ctx.Response.Headers.CacheControl = "no-store";
+                    return Results.File(nativePng, "image/png");
+                }
                 var (png, _) = await runtime.DedicatedLoginService.CaptureQrCodeAsync(runtime.DataDir, account_tag ?? "default", true, ct).ConfigureAwait(false);
                 if (png.Length == 0)
                 {
@@ -599,7 +618,17 @@ public static class HeadlessApiEndpoints
         });
 
         app.MapGet("/api/cloudgame/login/status", async (CancellationToken ct) =>
-            Results.Json(ApiEnvelope.Ok(await runtime.DedicatedLoginService.GetStatusAsync(ct).ConfigureAwait(false))));
+        {
+            if (NativeRuntimeProvider.IsNativeModeRequested()
+                && runtime.NativeRuntimeProvider is not null
+                && !runtime.LoginBrowserSession.IsConnected)
+            {
+                var nativeSt = await runtime.NativeRuntimeProvider.NativeQrLogin
+                    .GetStatusAsync(runtime.DataDir, null, ct).ConfigureAwait(false);
+                return Results.Json(ApiEnvelope.Ok(nativeSt));
+            }
+            return Results.Json(ApiEnvelope.Ok(await runtime.DedicatedLoginService.GetStatusAsync(ct).ConfigureAwait(false)));
+        });
 
         app.MapPost("/api/cloudgame/login/open", async (HttpRequest req, CancellationToken ct) =>
         {
@@ -607,6 +636,11 @@ public static class HeadlessApiEndpoints
             {
                 var body = await ReadJsonObjectAsync(req).ConfigureAwait(false);
                 var accountTag = body["account_tag"]?.GetValue<string>() ?? "default";
+                if (NativeRuntimeProvider.IsNativeModeRequested() && runtime.NativeRuntimeProvider is not null)
+                {
+                    return Results.Json(ApiEnvelope.Ok(await runtime.NativeRuntimeProvider.NativeQrLogin
+                        .OpenLoginAsync(runtime.DataDir, accountTag, ct).ConfigureAwait(false)));
+                }
                 return Results.Json(ApiEnvelope.Ok(await runtime.DedicatedLoginService.OpenLoginAsync(runtime.DataDir, accountTag, ct).ConfigureAwait(false)));
             }
             catch (Exception ex)
@@ -621,6 +655,32 @@ public static class HeadlessApiEndpoints
             {
                 var body = await ReadJsonObjectAsync(req).ConfigureAwait(false);
                 var accountTag = body["account_tag"]?.GetValue<string>() ?? "default";
+                if (NativeRuntimeProvider.IsNativeModeRequested() && runtime.NativeRuntimeProvider is not null)
+                {
+                    var (nativePng, nativeQrUrl, alreadyLoggedIn) = await runtime.NativeRuntimeProvider.NativeQrLogin
+                        .StartQrCodeAsync(runtime.DataDir, accountTag, forceRefresh: false, ct).ConfigureAwait(false);
+                    if (alreadyLoggedIn)
+                    {
+                        return Results.Json(ApiEnvelope.Ok(new
+                        {
+                            logged_in = true,
+                            has_qrcode = false,
+                            qrcode_available = false,
+                            qrcode_url = string.Empty,
+                            image_size = 0,
+                            native_qr = true
+                        }, "账号已登录，无需扫码"));
+                    }
+                    return Results.Json(ApiEnvelope.Ok(new
+                    {
+                        logged_in = false,
+                        has_qrcode = nativePng.Length > 0,
+                        qrcode_available = nativePng.Length > 0,
+                        qrcode_url = nativeQrUrl,
+                        image_size = nativePng.Length,
+                        native_qr = true
+                    }, "已获取原生协议登录二维码"));
+                }
                 var (png, qrUrl) = await runtime.DedicatedLoginService.CaptureQrCodeAsync(runtime.DataDir, accountTag, true, ct).ConfigureAwait(false);
                 if (png.Length == 0)
                 {
@@ -666,6 +726,20 @@ public static class HeadlessApiEndpoints
             {
                 var body = await ReadJsonObjectAsync(req).ConfigureAwait(false);
                 var accountTag = body["account_tag"]?.GetValue<string>() ?? "default";
+                if (NativeRuntimeProvider.IsNativeModeRequested() && runtime.NativeRuntimeProvider is not null)
+                {
+                    var (nativePng, nativeQrUrl, alreadyLoggedIn) = await runtime.NativeRuntimeProvider.NativeQrLogin
+                        .StartQrCodeAsync(runtime.DataDir, accountTag, forceRefresh: true, ct).ConfigureAwait(false);
+                    return Results.Json(ApiEnvelope.Ok(new
+                    {
+                        logged_in = alreadyLoggedIn,
+                        has_qrcode = nativePng.Length > 0,
+                        qrcode_available = nativePng.Length > 0,
+                        qrcode_url = nativeQrUrl,
+                        image_size = nativePng.Length,
+                        native_qr = true
+                    }, "原生协议二维码已刷新"));
+                }
                 var (png, qrUrl) = await runtime.DedicatedLoginService.CaptureQrCodeAsync(
                     runtime.DataDir,
                     accountTag,
@@ -712,6 +786,30 @@ public static class HeadlessApiEndpoints
 
         app.MapGet("/api/cloudgame/login/qrcode/image", async (HttpContext ctx, CancellationToken ct) =>
         {
+            if (NativeRuntimeProvider.IsNativeModeRequested()
+                && runtime.NativeRuntimeProvider is not null
+                && !runtime.LoginBrowserSession.IsConnected)
+            {
+                var (nativePng, _) = runtime.NativeRuntimeProvider.NativeQrLogin.GetCachedQrCode();
+                if (nativePng is null || nativePng.Length == 0)
+                {
+                    try
+                    {
+                        (nativePng, _, _) = await runtime.NativeRuntimeProvider.NativeQrLogin
+                            .StartQrCodeAsync(runtime.DataDir, runtime.LoginBrowserSession.ActiveAccountTag, forceRefresh: false, ct).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        return Results.Json(ApiEnvelope.Fail(ex.Message), statusCode: 503);
+                    }
+                }
+                if (nativePng is null || nativePng.Length == 0)
+                {
+                    return Results.Json(ApiEnvelope.Fail("暂无可用登录二维码，请点击刷新二维码"), statusCode: 404);
+                }
+                ctx.Response.Headers.CacheControl = "no-store";
+                return Results.File(nativePng, "image/png");
+            }
             var (png, _) = runtime.DedicatedLoginService.GetCachedQrCode();
             if (png is null || png.Length == 0)
             {

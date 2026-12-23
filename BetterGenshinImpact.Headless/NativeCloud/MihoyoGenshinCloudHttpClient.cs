@@ -61,6 +61,9 @@ public sealed class MihoyoCloudCredentials
     [JsonPropertyName("combo_login_result")]
     public JsonObject? ComboLoginResult { get; set; }
 
+    [JsonPropertyName("passport_cookies")]
+    public Dictionary<string, string>? PassportCookies { get; set; }
+
     [JsonIgnore]
     public bool IsComplete =>
         !string.IsNullOrWhiteSpace(OpenId) && !string.IsNullOrWhiteSpace(ComboToken);
@@ -773,6 +776,34 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
     public const int DefaultSpeedClientType = 7; // Web = 7, Mobile = 8
     public const int DefaultDesktopNetState = 4; // WIFI = 1, NET_4G = 2, UNKNOWN = 4
     public const int DefaultDesktopDpi = 96;
+    public const int DefaultBitRate = 5_120_000;
+    public const float DefaultBitrateMultiplier = 1.875f;
+
+    public static int ResolveNativeBitRate()
+    {
+        var raw = Environment.GetEnvironmentVariable("BGI_NATIVE_BIT_RATE")
+                  ?? Environment.GetEnvironmentVariable("CGM_NATIVE_BIT_RATE");
+        if (!string.IsNullOrWhiteSpace(raw)
+            && int.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
+        {
+            return Math.Clamp(parsed, 2_000_000, 20_000_000);
+        }
+        return DefaultBitRate;
+    }
+
+    public static float ResolveNativeBitrateMultiplier()
+    {
+        var raw = Environment.GetEnvironmentVariable("BGI_NATIVE_BITRATE_MULTIPLIER")
+                  ?? Environment.GetEnvironmentVariable("CGM_NATIVE_BITRATE_MULTIPLIER");
+        if (!string.IsNullOrWhiteSpace(raw)
+            && float.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed))
+        {
+            return Math.Clamp(parsed, 0.5f, 4.0f);
+        }
+        return DefaultBitrateMultiplier;
+    }
+
+    public JsonObject? LastQueueEstimate { get; private set; }
 
     /// <summary>
     /// 与浏览器 <c>JSON.stringify</c> 逐字节一致（不转义 <c>+</c>/<c>&amp;</c> 为 <c>\u002B</c>/<c>\u0026</c>）。
@@ -901,6 +932,46 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
     /// 2) 优先 <c>POST hk4e-sdk.mihoyo.com/hk4e_cn/combo/granter/login/webLogin</c>（对齐线上 <c>combo-web</c>），
     ///    若返回无 <c>combo_token</c> 且 step1 含 <c>(aid/uid, token)</c>，则自动回退到 <c>combo/granter/login/v2/login</c>（使用 <c>DefaultComboAppKey</c> 签名）。
     /// </summary>
+    /// <summary>
+    /// 优先尝试从已保存的 <see cref="MihoyoCloudCredentials.PassportCookies"/> 换取/刷新 <c>combo_token</c>（纯 HTTP 零浏览器），
+    /// 若缺失或失效则回退读取 Chromium <c>Default/Cookies</c>。
+    /// </summary>
+    public async Task<MihoyoCloudCredentials?> TryBootstrapFromSavedCookiesOrChromiumAsync(
+        string dataDir,
+        string accountTag,
+        MihoyoCloudCredentials? seedCreds = null,
+        CancellationToken ct = default)
+    {
+        if (seedCreds?.PassportCookies is { Count: > 0 } savedCookies)
+        {
+            var items = savedCookies
+                .Where(kv => !string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                .Select(kv => new ChromiumCookieEntry(".mihoyo.com", kv.Key, kv.Value, "/", 0, true, false))
+                .ToList();
+            if (items.Count > 0)
+            {
+                var snap = new ChromiumMihoyoCookieSnapshot(
+                    SourceDbPath: "passport_cookies",
+                    Cookies: items,
+                    DeviceId: seedCreds.DeviceId,
+                    DeviceFp: seedCreds.DeviceFp);
+                var fromSaved = await BootstrapFromCookiesAsync(snap, seedCreds, ct).ConfigureAwait(false);
+                if (fromSaved is { IsComplete: true })
+                {
+                    MihoyoCloudCredentials.SaveToDisk(dataDir, accountTag, fromSaved);
+                    return fromSaved;
+                }
+            }
+        }
+
+        var fromChrome = await TryBootstrapFromChromiumCookiesAsync(dataDir, accountTag, seedCreds, ct).ConfigureAwait(false);
+        if (fromChrome is { IsComplete: true })
+        {
+            MihoyoCloudCredentials.SaveToDisk(dataDir, accountTag, fromChrome);
+        }
+        return fromChrome;
+    }
+
     public async Task<MihoyoCloudCredentials?> TryBootstrapFromChromiumCookiesAsync(
         string dataDir,
         string accountTag,
@@ -1103,7 +1174,8 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
             AppVersion = seedCreds?.AppVersion is { Length: > 0 } av ? av : DefaultAppVersion,
             DeviceId = deviceId,
             DeviceFp = deviceFp,
-            ComboLoginResult = loginResult
+            ComboLoginResult = loginResult,
+            PassportCookies = new Dictionary<string, string>(cookieJar, StringComparer.Ordinal)
         };
     }
 
@@ -1224,6 +1296,110 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
 
     public Task<JsonObject> LoginAsync(MihoyoCloudCredentials creds, CancellationToken ct = default)
         => SendJsonAsync(HttpMethod.Post, "/gamer/api/login", creds, new JsonObject(), ct);
+
+    /// <summary>
+    /// 自动查询未读弹窗通知并领取每日/版本免费时长（<c>type == 2 &amp;&amp; func_type == 9 &amp;&amp; num &gt; 0</c>）。
+    /// 非致命辅助方法：任何接口异常仅记录调试日志，绝不阻断正常调度。
+    /// </summary>
+    public async Task<int> ClaimRewardNotificationsAsync(MihoyoCloudCredentials creds, CancellationToken ct = default)
+    {
+        var claimedMinutes = 0;
+        JsonObject data;
+        try
+        {
+            data = await SendJsonAsync(
+                HttpMethod.Get,
+                "/gamer/api/listNotifications?status=NotificationStatusUnread&type=NotificationTypePopup&is_sort=true",
+                creds,
+                null,
+                ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger?.LogDebug(ex, "云原神 listNotifications 非致命失败，跳过通知领取");
+            return 0;
+        }
+
+        if (data["list"] is not JsonArray listArr) return 0;
+        foreach (var node in listArr)
+        {
+            if (node is not JsonObject item) continue;
+            var notifId = ReadStringProperty(item, "id")?.Trim();
+            var status = ReadStringProperty(item, "status");
+            var typeStr = ReadStringProperty(item, "type");
+            if (string.IsNullOrWhiteSpace(notifId)
+                || !string.Equals(status, "NotificationStatusUnread", StringComparison.Ordinal)
+                || !string.Equals(typeStr, "NotificationTypePopup", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var msgRaw = ReadStringProperty(item, "msg");
+            if (string.IsNullOrWhiteSpace(msgRaw)) continue;
+            JsonObject? msgObj;
+            try
+            {
+                msgObj = JsonNode.Parse(msgRaw) as JsonObject;
+            }
+            catch
+            {
+                continue;
+            }
+            if (msgObj is null) continue;
+
+            var num = ReadIntProperty(msgObj, "num") ?? 0;
+            var msgType = ReadIntProperty(msgObj, "type");
+            var funcType = ReadIntProperty(msgObj, "func_type");
+            if (msgType == 2 && funcType == 9 && num > 0)
+            {
+                try
+                {
+                    await SendJsonAsync(
+                        HttpMethod.Post,
+                        "/gamer/api/ackNotification",
+                        creds,
+                        new JsonObject { ["id"] = notifId },
+                        ct).ConfigureAwait(false);
+                    claimedMinutes += num;
+                    _logger?.LogInformation(
+                        "已自动领取云原神免费时长通知: +{Minutes}分钟 (id={Id}, msg={Msg})",
+                        num, notifId, ReadStringProperty(msgObj, "msg") ?? string.Empty);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger?.LogDebug(ex, "云原神 ackNotification({Id}) 非致命失败", notifId);
+                }
+            }
+        }
+
+        return claimedMinutes;
+    }
+
+    public static JsonObject? ParseQueueEstimate(JsonObject? verifyData)
+    {
+        if (verifyData is null) return null;
+        static JsonObject? Extract(JsonObject? q)
+        {
+            if (q is null) return null;
+            return new JsonObject
+            {
+                ["queue_type"] = ReadStringProperty(q, "queue_type") ?? string.Empty,
+                ["queue_length"] = ReadIntProperty(q, "queue_length") ?? ReadIntProperty(q, "queue_len"),
+                ["queue_rank"] = ReadIntProperty(q, "queue_rank"),
+                ["branch_queue_len"] = ReadIntProperty(q, "branch_queue_len"),
+                ["waiting_time_min"] = ReadIntProperty(q, "waiting_time_min"),
+                ["query_interval"] = ReadIntProperty(q, "query_interval")
+            };
+        }
+
+        var normal = Extract(verifyData["queue_info"] as JsonObject);
+        var coin = Extract(verifyData["prior_queue_info"] as JsonObject);
+        if (normal is null && coin is null) return null;
+        var result = new JsonObject();
+        if (normal is not null) result["normal"] = normal;
+        if (coin is not null) result["coin"] = coin;
+        return result;
+    }
 
     public async Task<MihoyoWalletResult> GetWalletAsync(MihoyoCloudCredentials creds, CancellationToken ct = default)
     {
@@ -1850,6 +2026,9 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
                 innerException: ex);
         }
 
+        // 0. 自动领取未读免费时长奖励通知（每日15分钟 / 版本赠送时长等）
+        await ClaimRewardNotificationsAsync(creds, ct).ConfigureAwait(false);
+
         // 1. 钱包与畅玩卡配额检查
         var wallet = await GetWalletAsync(creds, ct).ConfigureAwait(false);
         if (wallet.Quota.Checked)
@@ -1921,8 +2100,23 @@ public sealed class MihoyoGenshinCloudHttpClient : IDisposable
             }
         }
 
-        // 3. 调度前校验
-        try { await PreDispatchVerifyAsync(creds, effectiveOpt.BizKey, effectiveOpt.NodeId, effectiveOpt.RegionIds, ct).ConfigureAwait(false); }
+        // 3. 调度前校验（同时记录普通/优先队列预估）
+        try
+        {
+            var verifyData = await PreDispatchVerifyAsync(creds, effectiveOpt.BizKey, effectiveOpt.NodeId, effectiveOpt.RegionIds, ct).ConfigureAwait(false);
+            LastQueueEstimate = ParseQueueEstimate(verifyData);
+            if (LastQueueEstimate is not null)
+            {
+                var normalEst = LastQueueEstimate["normal"] as JsonObject;
+                var coinEst = LastQueueEstimate["coin"] as JsonObject;
+                _logger?.LogInformation(
+                    "云原神队列预估: 普通队列人数={NormalLen}/预计{NormalWait}分钟, 优先队列人数={CoinLen}/预计{CoinWait}分钟",
+                    normalEst?["queue_length"]?.ToString() ?? "?",
+                    normalEst?["waiting_time_min"]?.ToString() ?? "?",
+                    coinEst?["queue_length"]?.ToString() ?? "?",
+                    coinEst?["waiting_time_min"]?.ToString() ?? "?");
+            }
+        }
         catch (MihoyoApiException ex) when (IsAuthRetcode(ex.Retcode))
         {
             throw new HeadlessTaskFailureException("LOGIN_REQUIRED", $"LOGIN_REQUIRED: {ex.ApiMessage}", exitCode: 21, innerException: ex);

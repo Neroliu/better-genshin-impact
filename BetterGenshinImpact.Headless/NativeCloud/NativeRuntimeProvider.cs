@@ -29,6 +29,7 @@ public sealed class NativeRuntimeProvider : IGameRuntimeProvider, IAsyncDisposab
 
     private readonly CdpRuntimeProvider _cdpProvider;
     private readonly MihoyoGenshinCloudHttpClient _mihoyoClient;
+    private readonly NativePassportQrLoginService _nativeQrLogin;
     private readonly IMaskWindowDrawingBoard _maskDrawingBoard;
     private readonly IMaskWindowMapState _maskMapState;
     private readonly ILogger<NativeRuntimeProvider> _logger;
@@ -52,11 +53,14 @@ public sealed class NativeRuntimeProvider : IGameRuntimeProvider, IAsyncDisposab
     {
         _cdpProvider = cdpProvider ?? throw new ArgumentNullException(nameof(cdpProvider));
         _mihoyoClient = mihoyoClient ?? throw new ArgumentNullException(nameof(mihoyoClient));
+        _nativeQrLogin = new NativePassportQrLoginService(_mihoyoClient, logger);
         _maskDrawingBoard = maskDrawingBoard ?? throw new ArgumentNullException(nameof(maskDrawingBoard));
         _maskMapState = maskMapState ?? throw new ArgumentNullException(nameof(maskMapState));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _dataDir = dataDir ?? throw new ArgumentNullException(nameof(dataDir));
     }
+
+    public NativePassportQrLoginService NativeQrLogin => _nativeQrLogin;
 
     public GameRuntimeKind Kind => GameRuntimeKind.WebPage;
 
@@ -165,7 +169,7 @@ public sealed class NativeRuntimeProvider : IGameRuntimeProvider, IAsyncDisposab
             if (!creds.IsComplete)
             {
                 var cookieCreds = await _mihoyoClient
-                    .TryBootstrapFromChromiumCookiesAsync(_dataDir, accountTag, creds, ct)
+                    .TryBootstrapFromSavedCookiesOrChromiumAsync(_dataDir, accountTag, creds, ct)
                     .ConfigureAwait(false);
                 if (cookieCreds is { IsComplete: true })
                 {
@@ -204,7 +208,8 @@ public sealed class NativeRuntimeProvider : IGameRuntimeProvider, IAsyncDisposab
                 Resolution = $"{CdpBrowserSession.TargetWidth}x{CdpBrowserSession.TargetHeight}",
                 Width = CdpBrowserSession.TargetWidth,
                 Height = CdpBrowserSession.TargetHeight,
-                CodecType = 1
+                CodecType = 1,
+                BitRate = MihoyoGenshinCloudHttpClient.ResolveNativeBitRate()
             };
 
             SdkStartGameParams sdkParams;
@@ -223,10 +228,10 @@ public sealed class NativeRuntimeProvider : IGameRuntimeProvider, IAsyncDisposab
             }
             catch (HeadlessTaskFailureException ex) when (ex.ErrorCode == "LOGIN_REQUIRED" && !bootstrappedFromCookies)
             {
-                // 若磁盘/环境变量缓存的 combo_token 已失效，尝试从 Chromium Cookies 自动刷新一次
-                _logger.LogInformation("缓存的云原神 combo_token 已失效，尝试通过 Chromium Cookies 自动刷新");
+                // 若磁盘/环境变量缓存的 combo_token 已失效，尝试从已保存的 PassportCookies 或 Chromium Cookies 自动刷新一次
+                _logger.LogInformation("缓存的云原神 combo_token 已失效，尝试通过已保存的 PassportCookies/Chromium Cookies 自动刷新");
                 var refreshed = await _mihoyoClient
-                    .TryBootstrapFromChromiumCookiesAsync(_dataDir, accountTag, creds, ct)
+                    .TryBootstrapFromSavedCookiesOrChromiumAsync(_dataDir, accountTag, creds, ct)
                     .ConfigureAwait(false);
                 if (refreshed is not { IsComplete: true })
                 {
@@ -249,6 +254,8 @@ public sealed class NativeRuntimeProvider : IGameRuntimeProvider, IAsyncDisposab
             string? sessionId = null;
             try
             {
+                var safeTag = CdpBrowserSession.SanitizeAccountTag(accountTag);
+                var cloudDataPath = System.IO.Path.Combine(_dataDir, "native_cloud_data", $"{safeTag}.json");
                 var sessionReq = new NativeMihoyoSessionRequest(
                     GameId: "bgi",
                     AccountTag: accountTag,
@@ -264,7 +271,10 @@ public sealed class NativeRuntimeProvider : IGameRuntimeProvider, IAsyncDisposab
                         AutoAcceptAgreement: true,
                         Aid: creds.ResolveAid(),
                         SdkVersion: MihoyoGenshinCloudHttpClient.DefaultCgSdkVersion,
-                        TerminalType: MihoyoGenshinCloudHttpClient.DefaultTerminalType),
+                        TerminalType: MihoyoGenshinCloudHttpClient.DefaultTerminalType,
+                        AdditionalControlChannelUrls: sdkParams.AdditionalGameControlChannelUrls,
+                        CloudDataPath: cloudDataPath,
+                        BitrateMultiplier: MihoyoGenshinCloudHttpClient.ResolveNativeBitrateMultiplier()),
                     Width: CdpBrowserSession.TargetWidth,
                     Height: CdpBrowserSession.TargetHeight,
                     EnableAudio: false);
@@ -429,6 +439,7 @@ public sealed class NativeRuntimeProvider : IGameRuntimeProvider, IAsyncDisposab
     public async ValueTask DisposeAsync()
     {
         await CloseActiveSessionAsync(CancellationToken.None).ConfigureAwait(false);
+        _nativeQrLogin.Dispose();
         _sessionLock.Dispose();
     }
 }

@@ -40,7 +40,10 @@ public sealed record NativeMihoyoSessionConfig(
     bool AutoAcceptAgreement = true,
     string Aid = "",
     string SdkVersion = MihoyoGenshinCloudHttpClient.DefaultCgSdkVersion,
-    uint TerminalType = MihoyoGenshinCloudHttpClient.DefaultTerminalType);
+    uint TerminalType = MihoyoGenshinCloudHttpClient.DefaultTerminalType,
+    IReadOnlyList<string>? AdditionalControlChannelUrls = null,
+    string? CloudDataPath = null,
+    float? BitrateMultiplier = null);
 
 public sealed record NativeMihoyoSessionRequest(
     string GameId,
@@ -205,6 +208,29 @@ public sealed class NativeSidecarClient : IDisposable
             ["combo_login_result"] = request.Mihoyo.ComboLoginResult?.DeepClone() ?? new JsonObject(),
             ["auto_accept_agreement"] = request.Mihoyo.AutoAcceptAgreement
         };
+        if (request.Mihoyo.AdditionalControlChannelUrls is { Count: > 0 } extraUrls)
+        {
+            var arr = new JsonArray();
+            foreach (var u in extraUrls)
+            {
+                if (!string.IsNullOrWhiteSpace(u) && !string.Equals(u, request.Mihoyo.ControlChannelUrl, StringComparison.Ordinal))
+                {
+                    arr.Add(u);
+                }
+            }
+            if (arr.Count > 0)
+            {
+                mihoyoObj["additional_control_channel_urls"] = arr;
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(request.Mihoyo.CloudDataPath))
+        {
+            mihoyoObj["cloud_data_path"] = request.Mihoyo.CloudDataPath;
+        }
+        if (request.Mihoyo.BitrateMultiplier is > 0f)
+        {
+            mihoyoObj["bitrate_multiplier"] = request.Mihoyo.BitrateMultiplier.Value;
+        }
 
         return new JsonObject
         {
